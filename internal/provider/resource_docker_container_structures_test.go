@@ -247,6 +247,83 @@ func TestDeviceCgroupRulesSchemaAndConversion(t *testing.T) {
 	}
 }
 
+func TestContainerImageForState(t *testing.T) {
+	const imageID = "sha256:95f45f955052d6485b34fb167a1b938e3dd684b4fc43115a77faf23593d4c513"
+
+	inspect := func(configImage string) container.InspectResponse {
+		return container.InspectResponse{
+			ContainerJSONBase: &container.ContainerJSONBase{Image: imageID},
+			Config:            &container.Config{Image: configImage},
+		}
+	}
+	resolve := func(image string) string {
+		if image == "localhost/tftest:1.0" || image == "busybox@sha256:98ad9d1a2be345201bb0709b0d38655eb1b370145c7d94ca1fe9c421f76e245a" {
+			return imageID
+		}
+		return ""
+	}
+
+	tests := []struct {
+		name           string
+		configured     string
+		reported       string
+		resolveImageID func(string) string
+		want           string
+	}{
+		{name: "docker: name as configured", configured: "busybox:1.35.0", reported: "busybox:1.35.0", want: "busybox:1.35.0"},
+		{name: "docker: image ID", configured: imageID, reported: imageID, want: imageID},
+		{name: "docker: image ID configured, name reported", configured: "sha256:0000", reported: "busybox:1.35.0", want: imageID},
+		{name: "docker: another image", configured: "busybox:1.35.0", reported: "nginx:latest", want: "nginx:latest"},
+		{name: "docker: import", configured: "", reported: "busybox:1.35.0", want: "busybox:1.35.0"},
+		{name: "podman: fully qualified name reported", configured: "busybox:1.35.0", reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: "busybox:1.35.0"},
+		{name: "podman: implicit tag", configured: "busybox", reported: "docker.io/library/busybox:latest", resolveImageID: resolve, want: "busybox"},
+		{name: "podman: image ID", configured: imageID, reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: imageID},
+		{name: "podman: digest", configured: "busybox@sha256:98ad9d1a2be345201bb0709b0d38655eb1b370145c7d94ca1fe9c421f76e245a", reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: "busybox@sha256:98ad9d1a2be345201bb0709b0d38655eb1b370145c7d94ca1fe9c421f76e245a"},
+		{name: "podman: name which resolves to the image", configured: "localhost/tftest:1.0", reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: "localhost/tftest:1.0"},
+		{name: "podman: another image", configured: "nginx:latest", reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: "docker.io/library/busybox:1.35.0"},
+		{name: "podman: import", configured: "", reported: "docker.io/library/busybox:1.35.0", resolveImageID: resolve, want: imageID},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := containerImageForState(test.configured, inspect(test.reported), test.resolveImageID); got != test.want {
+				t.Fatalf("expected %q, got %q", test.want, got)
+			}
+		})
+	}
+}
+
+func TestStopSignalForState(t *testing.T) {
+	tests := []struct {
+		configured string
+		reported   string
+		want       string
+	}{
+		{configured: "", reported: "", want: ""},
+		{configured: "", reported: "15", want: "15"},
+		{configured: "SIGTERM", reported: "SIGTERM", want: "SIGTERM"},
+		{configured: "SIGTERM", reported: "15", want: "SIGTERM"},
+		{configured: "term", reported: "15", want: "term"},
+		{configured: "SIGQUIT", reported: "3", want: "SIGQUIT"},
+		{configured: "9", reported: "SIGKILL", want: "9"},
+		{configured: "SIGRTMIN+3", reported: "37", want: "SIGRTMIN+3"},
+		{configured: "SIGRTMAX-1", reported: "63", want: "SIGRTMAX-1"},
+		{configured: "SIGUSR1", reported: "10", want: "SIGUSR1"},
+		{configured: "SIGTERM", reported: "9", want: "9"},
+		{configured: "SIGTERM", reported: "SIGKILL", want: "SIGKILL"},
+		{configured: "SIGNOPE", reported: "15", want: "15"},
+		{configured: "SIGTERM+1", reported: "16", want: "16"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.configured+"/"+test.reported, func(t *testing.T) {
+			if got := stopSignalForState(test.configured, test.reported); got != test.want {
+				t.Fatalf("expected %q, got %q", test.want, got)
+			}
+		})
+	}
+}
+
 func TestContainerHasHealthcheck(t *testing.T) {
 	healthcheck := &container.HealthConfig{Test: []string{"CMD", "true"}}
 
@@ -334,5 +411,37 @@ func TestExpandContainerMounts(t *testing.T) {
 
 	if mounts := expandContainerMounts(nil); len(mounts) != 0 {
 		t.Fatalf("expected no mounts, got %#v", mounts)
+	}
+}
+
+func TestContainerCapabilitiesForState(t *testing.T) {
+	tests := []struct {
+		name           string
+		configuredAdd  []string
+		configuredDrop []string
+		reportedAdd    []string
+		reportedDrop   []string
+		wantConfigured bool
+	}{
+		{name: "equal", configuredAdd: []string{"ALL"}, configuredDrop: []string{"CAP_SYS_ADMIN"}, reportedAdd: []string{"ALL"}, reportedDrop: []string{"CAP_SYS_ADMIN"}, wantConfigured: true},
+		{name: "docker adds the prefix", configuredAdd: []string{"NET_ADMIN", "CAP_SYS_TIME"}, configuredDrop: []string{"CAP_CHOWN", "mknod"}, reportedAdd: []string{"CAP_SYS_TIME", "CAP_NET_ADMIN"}, reportedDrop: []string{"CAP_CHOWN", "CAP_MKNOD"}, wantConfigured: true},
+		{name: "podman removes the prefix", configuredAdd: []string{"CAP_NET_ADMIN"}, configuredDrop: []string{"CAP_KILL"}, reportedAdd: []string{"NET_ADMIN"}, reportedDrop: []string{"KILL"}, wantConfigured: true},
+		{name: "nothing dropped", configuredAdd: []string{"NET_ADMIN"}, configuredDrop: []string{}, reportedAdd: []string{"CAP_NET_ADMIN"}, reportedDrop: nil, wantConfigured: true},
+		{name: "another capability added", configuredAdd: []string{"NET_ADMIN"}, reportedAdd: []string{"CAP_NET_ADMIN", "CAP_SYS_TIME"}},
+		{name: "a capability is missing", configuredAdd: []string{"NET_ADMIN", "SYS_TIME"}, reportedAdd: []string{"CAP_NET_ADMIN"}},
+		{name: "another capability dropped", configuredAdd: []string{"NET_ADMIN"}, configuredDrop: []string{"KILL"}, reportedAdd: []string{"CAP_NET_ADMIN"}, reportedDrop: []string{"CAP_CHOWN"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			gotAdd, gotDrop := containerCapabilitiesForState(test.configuredAdd, test.configuredDrop, test.reportedAdd, test.reportedDrop)
+			wantAdd, wantDrop := test.reportedAdd, test.reportedDrop
+			if test.wantConfigured {
+				wantAdd, wantDrop = test.configuredAdd, test.configuredDrop
+			}
+			if !reflect.DeepEqual(gotAdd, wantAdd) || !reflect.DeepEqual(gotDrop, wantDrop) {
+				t.Fatalf("expected add %v and drop %v, got add %v and drop %v", wantAdd, wantDrop, gotAdd, gotDrop)
+			}
+		})
 	}
 }

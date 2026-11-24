@@ -4,11 +4,19 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/go-units"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
+
+// podmanGenericRuntime is what Podman reports as the runtime of every container, no matter
+// which OCI runtime (crun, runc, ...) runs it.
+const podmanGenericRuntime = "oci"
 
 // podmanFirstVersionWithContainerUpdate is the first major version of Podman which
 // implements the endpoint to update the resources and the restart policy of a container.
@@ -19,6 +27,232 @@ const podmanFirstVersionWithContainerUpdate = 5
 var containerUpdatableAttributes = []string{
 	"restart", "max_retry_count", "cpu_shares", "memory", "memory_reservation", "cpu_set", "memory_swap",
 	"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
+}
+
+// podmanContainerForState returns the container as Docker would report it, for the settings the
+// Docker-compatible API of Podman reports differently although they are as configured:
+//
+//   - 'domainname', 'log_opts', 'sysctls', 'storage_opts', 'device_cgroup_rules', 'userns_mode'
+//     and the permissions of 'devices' are not reported at all
+//   - 'runtime' is always reported as 'oci'
+//   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
+//     with its defaults, 'memory_swap' is derived from 'memory'
+//
+// The configured value is only kept if what Podman reports does not contradict it. Everything
+// else is the truth of the engine, so a real drift is still detected. The given container is not modified.
+func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse) container.InspectResponse {
+	if c.ContainerJSONBase == nil || c.HostConfig == nil || c.Config == nil { //nolint:staticcheck
+		return c
+	}
+
+	base := *c.ContainerJSONBase
+	hostConfig := *c.HostConfig
+	config := *c.Config
+	base.HostConfig = &hostConfig
+	c.ContainerJSONBase = &base
+	c.Config = &config
+
+	if config.Domainname == "" {
+		config.Domainname = d.Get("domainname").(string)
+	}
+
+	if runtime := d.Get("runtime").(string); runtime != "" && hostConfig.Runtime == podmanGenericRuntime {
+		hostConfig.Runtime = runtime
+	}
+	if logOpts := d.Get("log_opts").(map[string]interface{}); len(logOpts) > 0 && len(hostConfig.LogConfig.Config) == 0 {
+		hostConfig.LogConfig.Config = mapTypeMapValsToString(logOpts)
+	}
+	if sysctls := d.Get("sysctls").(map[string]interface{}); len(sysctls) > 0 && len(hostConfig.Sysctls) == 0 {
+		hostConfig.Sysctls = mapTypeMapValsToString(sysctls)
+	}
+	if storageOpts := d.Get("storage_opts").(map[string]interface{}); len(storageOpts) > 0 && len(hostConfig.StorageOpt) == 0 {
+		hostConfig.StorageOpt = mapTypeMapValsToString(storageOpts)
+	}
+	if deviceCgroupRules := d.Get("device_cgroup_rules").(*schema.Set); deviceCgroupRules.Len() > 0 && len(hostConfig.DeviceCgroupRules) == 0 {
+		hostConfig.DeviceCgroupRules = stringSetToStringSlice(deviceCgroupRules)
+	}
+	if hostConfig.UsernsMode == "" {
+		hostConfig.UsernsMode = container.UsernsMode(d.Get("userns_mode").(string))
+	}
+
+	// Podman derives the swap limit from the memory limit if none or an unlimited one is requested
+	if memorySwap := d.Get("memory_swap").(int); memorySwap <= 0 && hostConfig.Memory > 0 && hostConfig.MemorySwap == 2*hostConfig.Memory {
+		hostConfig.MemorySwap = int64(memorySwap)
+	}
+
+	if configuredSecurityOpts := stringSetToStringSlice(d.Get("security_opts").(*schema.Set)); len(configuredSecurityOpts) > 0 {
+		hostConfig.SecurityOpt = podmanContainerSecurityOpts(configuredSecurityOpts, hostConfig.SecurityOpt, hostConfig.Privileged)
+	}
+
+	if configuredAdd, configuredDrop, ok := configuredContainerCapabilities(d); ok {
+		hostConfig.CapAdd, hostConfig.CapDrop = podmanContainerCapabilities(configuredAdd, configuredDrop, hostConfig.CapAdd, hostConfig.CapDrop)
+	}
+
+	// The compatibility API does not report the ulimits it was asked for reliably: the names are
+	// those of the OCI runtime, the defaults of Podman are added and rootless Podman keeps
+	// its own limits. A limit cannot change after the container was created, so the configured ones
+	// are kept. podmanContainerCreateWarnings reports the ones which were not applied.
+	if configuredUlimits := d.Get("ulimit").(*schema.Set); configuredUlimits.Len() > 0 {
+		hostConfig.Ulimits = ulimitsToDockerUlimits(configuredUlimits)
+	}
+
+	if configuredDevices := d.Get("devices").(*schema.Set); configuredDevices.Len() > 0 {
+		hostConfig.Devices = podmanContainerDevices(deviceSetToDockerDevices(configuredDevices), hostConfig.Devices)
+	}
+
+	return c
+}
+
+// podmanContainerCapabilities returns the added and dropped capabilities for the state.
+// Podman does not report what was requested but how the effective capabilities differ from its
+// default set, spelled without the 'CAP_' prefix: 'ALL' is expanded, dropping a capability which is
+// not in the default set is not reported and neither is adding one which already is. The configured
+// capabilities are kept as long as every reported capability is explained by them.
+func podmanContainerCapabilities(configuredAdd, configuredDrop, reportedAdd, reportedDrop []string) ([]string, []string) {
+	add, addAll := canonicalCapabilities(configuredAdd)
+	drop, dropAll := canonicalCapabilities(configuredDrop)
+
+	for _, capability := range reportedAdd {
+		capability = canonicalCapability(capability)
+		_, added := add[capability]
+		_, dropped := drop[capability]
+		if !added && (!addAll || dropped) {
+			return reportedAdd, reportedDrop
+		}
+	}
+	for _, capability := range reportedDrop {
+		capability = canonicalCapability(capability)
+		_, added := add[capability]
+		_, dropped := drop[capability]
+		if !dropped && (!dropAll || added) {
+			return reportedAdd, reportedDrop
+		}
+	}
+
+	return configuredAdd, configuredDrop
+}
+
+// canonicalSecurityOpt returns the spelling Podman reports a security option in.
+func canonicalSecurityOpt(securityOpt string) string {
+	securityOpt = strings.TrimSpace(securityOpt)
+	switch securityOpt {
+	case "no-new-privileges:true", "no-new-privileges=true":
+		return "no-new-privileges"
+	}
+
+	return securityOpt
+}
+
+// podmanContainerSecurityOpts returns the security options for the state: the configured ones if
+// Podman reports the same options, apart from their spelling ('no-new-privileges:true') and the
+// 'unmask=all' it adds to privileged containers, the reported ones otherwise.
+func podmanContainerSecurityOpts(configured, reported []string, privileged bool) []string {
+	configuredSet := make(map[string]struct{}, len(configured))
+	for _, securityOpt := range configured {
+		configuredSet[canonicalSecurityOpt(securityOpt)] = struct{}{}
+	}
+
+	reportedSet := make(map[string]struct{}, len(reported))
+	for _, securityOpt := range reported {
+		securityOpt = canonicalSecurityOpt(securityOpt)
+		if _, ok := configuredSet[securityOpt]; !ok && privileged && securityOpt == "unmask=all" {
+			continue
+		}
+		reportedSet[securityOpt] = struct{}{}
+	}
+
+	if len(configuredSet) != len(reportedSet) {
+		return reported
+	}
+	for securityOpt := range configuredSet {
+		if _, ok := reportedSet[securityOpt]; !ok {
+			return reported
+		}
+	}
+
+	return configured
+}
+
+// canonicalUlimitName returns the name of a ulimit as Docker spells it: Podman
+// reports 'RLIMIT_NOFILE' for 'nofile'.
+func canonicalUlimitName(name string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "rlimit_")
+}
+
+// podmanUnappliedUlimits returns the names of the configured ulimits the container does not have.
+func podmanUnappliedUlimits(configured, reported []*units.Ulimit) []string {
+	reportedByName := make(map[string]*units.Ulimit, len(reported))
+	for _, ulimit := range reported {
+		if ulimit != nil {
+			reportedByName[canonicalUlimitName(ulimit.Name)] = ulimit
+		}
+	}
+
+	unapplied := make([]string, 0)
+	for _, ulimit := range configured {
+		if ulimit == nil {
+			continue
+		}
+		reportedUlimit, ok := reportedByName[canonicalUlimitName(ulimit.Name)]
+		if !ok || reportedUlimit.Soft != ulimit.Soft || reportedUlimit.Hard != ulimit.Hard {
+			unapplied = append(unapplied, ulimit.Name)
+		}
+	}
+	sort.Strings(unapplied)
+
+	return unapplied
+}
+
+// podmanContainerDevices returns the devices for the state. Rootful Podman reports the devices of a
+// container without their cgroup permissions, which are taken from the configuration. Rootless Podman
+// mounts the devices into the container instead and does not report them at all, so the configured
+// devices are kept as they cannot be compared with anything.
+func podmanContainerDevices(configured, reported []container.DeviceMapping) []container.DeviceMapping {
+	if len(reported) == 0 {
+		return configured
+	}
+
+	permissionsByHostPath := make(map[string]string, len(configured))
+	for _, device := range configured {
+		permissionsByHostPath[device.PathOnHost] = device.CgroupPermissions
+	}
+
+	devices := make([]container.DeviceMapping, 0, len(reported))
+	for _, device := range reported {
+		if device.CgroupPermissions == "" {
+			device.CgroupPermissions = permissionsByHostPath[device.PathOnHost]
+		}
+		devices = append(devices, device)
+	}
+
+	return devices
+}
+
+// podmanContainerCreateWarnings returns the warnings for the settings of a container which Podman
+// accepted but did not apply. They are kept in the state as configured, so they do not cause a diff.
+func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectResponse) diag.Diagnostics {
+	if c.ContainerJSONBase == nil || c.HostConfig == nil || c.Config == nil { //nolint:staticcheck
+		return nil
+	}
+
+	ignored := make([]string, 0)
+	if domainname := d.Get("domainname").(string); domainname != "" && c.Config.Domainname != domainname {
+		ignored = append(ignored, "domainname")
+	}
+	for _, name := range podmanUnappliedUlimits(ulimitsToDockerUlimits(d.Get("ulimit").(*schema.Set)), c.HostConfig.Ulimits) {
+		ignored = append(ignored, "ulimit "+strconv.Quote(name))
+	}
+	if len(ignored) == 0 {
+		return nil
+	}
+
+	return diag.Diagnostics{
+		diag.Diagnostic{
+			Severity: diag.Warning,
+			Summary:  "Container settings are ignored by Podman",
+			Detail:   fmt.Sprintf("Podman did not apply the following settings of the container '%s': %s", d.Get("name").(string), strings.Join(ignored, ", ")),
+		},
+	}
 }
 
 // podmanSupportsContainerUpdate returns true if the given version of Podman implements the endpoint

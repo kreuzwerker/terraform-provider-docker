@@ -2,10 +2,367 @@ package provider
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"testing"
 
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/go-units"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
+
+// podmanDefaultContainer returns a container as the Docker-compatible API of Podman 4.9.3
+// reports it if it was created with the defaults of the provider.
+func podmanDefaultContainer() container.InspectResponse {
+	return container.InspectResponse{
+		ContainerJSONBase: &container.ContainerJSONBase{
+			ID:    "ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641",
+			Image: "sha256:95f45f955052d6485b34fb167a1b938e3dd684b4fc43115a77faf23593d4c513",
+			Name:  "/tf-test",
+			State: &container.State{Running: true, Health: &container.Health{}},
+			HostConfig: &container.HostConfig{
+				Binds:       []string{},
+				LogConfig:   container.LogConfig{Type: "journald"},
+				NetworkMode: "bridge",
+				CapAdd:      []string{},
+				CapDrop:     []string{},
+				IpcMode:     "shareable",
+				PidMode:     "private",
+				SecurityOpt: []string{},
+				ShmSize:     65536000,
+				Runtime:     "oci",
+				Resources: container.Resources{
+					Devices: []container.DeviceMapping{},
+					Ulimits: []*units.Ulimit{
+						{Name: "RLIMIT_NOFILE", Hard: 1048576, Soft: 1048576},
+						{Name: "RLIMIT_NPROC", Hard: 19512, Soft: 19512},
+					},
+				},
+			},
+		},
+		Mounts: []container.MountPoint{},
+		Config: &container.Config{
+			Hostname:   "ca57135ed024",
+			Image:      "docker.io/library/busybox:1.35.0",
+			WorkingDir: "/",
+			StopSignal: "15",
+		},
+		NetworkSettings: &container.NetworkSettings{
+			Networks: map[string]*network.EndpointSettings{
+				"podman": {NetworkID: "podman", Aliases: []string{"ca57135ed024"}},
+			},
+		},
+	}
+}
+
+func testContainerResourceData(t *testing.T, raw map[string]interface{}) *schema.ResourceData {
+	t.Helper()
+
+	if _, ok := raw["name"]; !ok {
+		raw["name"] = "tf-test"
+	}
+	if _, ok := raw["image"]; !ok {
+		raw["image"] = "busybox:1.35.0"
+	}
+
+	return schema.TestResourceDataRaw(t, resourceDockerContainer().Schema, raw)
+}
+
+func TestPodmanContainerForState_defaults(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{})
+	reported := podmanDefaultContainer()
+
+	got := podmanContainerForState(d, reported)
+
+	if !reflect.DeepEqual(got.HostConfig, reported.HostConfig) { //nolint:staticcheck
+		t.Fatalf("expected the host config of a default container to be unchanged, got %#v", got.HostConfig) //nolint:staticcheck
+	}
+	if !reflect.DeepEqual(got.Config, reported.Config) {
+		t.Fatalf("expected the config of a default container to be unchanged, got %#v", got.Config)
+	}
+}
+
+func TestPodmanContainerForState_keepsConfiguredSettings(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{
+		"domainname":          "example.org",
+		"runtime":             "crun",
+		"log_driver":          "json-file",
+		"log_opts":            map[string]interface{}{"max-size": "10m"},
+		"sysctls":             map[string]interface{}{"net.ipv4.ip_forward": "1"},
+		"storage_opts":        map[string]interface{}{"size": "1G"},
+		"device_cgroup_rules": []interface{}{"c 1:3 rwm"},
+		"userns_mode":         "host",
+		"memory":              256,
+		"memory_swap":         -1,
+		"security_opts":       []interface{}{"no-new-privileges:true", "label=disable"},
+		"capabilities": []interface{}{
+			map[string]interface{}{
+				"add":  []interface{}{"ALL"},
+				"drop": []interface{}{"CAP_SYS_ADMIN"},
+			},
+		},
+		"ulimit": []interface{}{
+			map[string]interface{}{"name": "nofile", "soft": 2000, "hard": 4000},
+		},
+		"devices": []interface{}{
+			map[string]interface{}{"host_path": "/dev/zero", "container_path": "/dev/zero2", "permissions": "rw"},
+		},
+	})
+
+	reported := podmanDefaultContainer()
+	reported.HostConfig.LogConfig.Type = "json-file"                                                                  //nolint:staticcheck
+	reported.HostConfig.Memory = 256 * 1024 * 1024                                                                    //nolint:staticcheck
+	reported.HostConfig.MemorySwap = 512 * 1024 * 1024                                                                //nolint:staticcheck
+	reported.HostConfig.SecurityOpt = []string{"no-new-privileges", "label=disable"}                                  //nolint:staticcheck
+	reported.HostConfig.CapAdd = []string{"AUDIT_CONTROL", "NET_ADMIN", "SYS_TIME"}                                   //nolint:staticcheck
+	reported.HostConfig.Devices = []container.DeviceMapping{{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero2"}} //nolint:staticcheck
+
+	got := podmanContainerForState(d, reported)
+	hostConfig := got.HostConfig //nolint:staticcheck
+
+	if got.Config.Domainname != "example.org" {
+		t.Errorf("unexpected domainname: %q", got.Config.Domainname)
+	}
+	if hostConfig.Runtime != "crun" {
+		t.Errorf("unexpected runtime: %q", hostConfig.Runtime)
+	}
+	if !reflect.DeepEqual(hostConfig.LogConfig.Config, map[string]string{"max-size": "10m"}) {
+		t.Errorf("unexpected log opts: %#v", hostConfig.LogConfig.Config)
+	}
+	if !reflect.DeepEqual(hostConfig.Sysctls, map[string]string{"net.ipv4.ip_forward": "1"}) {
+		t.Errorf("unexpected sysctls: %#v", hostConfig.Sysctls)
+	}
+	if !reflect.DeepEqual(hostConfig.StorageOpt, map[string]string{"size": "1G"}) {
+		t.Errorf("unexpected storage opts: %#v", hostConfig.StorageOpt)
+	}
+	if !reflect.DeepEqual(hostConfig.DeviceCgroupRules, []string{"c 1:3 rwm"}) {
+		t.Errorf("unexpected device cgroup rules: %#v", hostConfig.DeviceCgroupRules)
+	}
+	if hostConfig.UsernsMode != "host" {
+		t.Errorf("unexpected userns mode: %q", hostConfig.UsernsMode)
+	}
+	if hostConfig.MemorySwap != -1 {
+		t.Errorf("unexpected memory swap: %d", hostConfig.MemorySwap)
+	}
+	securityOpts := append([]string{}, hostConfig.SecurityOpt...)
+	sort.Strings(securityOpts)
+	if !reflect.DeepEqual(securityOpts, []string{"label=disable", "no-new-privileges:true"}) {
+		t.Errorf("unexpected security opts: %#v", hostConfig.SecurityOpt)
+	}
+	if !reflect.DeepEqual([]string(hostConfig.CapAdd), []string{"ALL"}) || !reflect.DeepEqual([]string(hostConfig.CapDrop), []string{"CAP_SYS_ADMIN"}) {
+		t.Errorf("unexpected capabilities: add %#v, drop %#v", hostConfig.CapAdd, hostConfig.CapDrop)
+	}
+	if !reflect.DeepEqual(hostConfig.Ulimits, []*units.Ulimit{{Name: "nofile", Soft: 2000, Hard: 4000}}) {
+		t.Errorf("unexpected ulimits: %#v", hostConfig.Ulimits)
+	}
+	if !reflect.DeepEqual(hostConfig.Devices, []container.DeviceMapping{{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero2", CgroupPermissions: "rw"}}) {
+		t.Errorf("unexpected devices: %#v", hostConfig.Devices)
+	}
+
+	// the reported container must not be modified
+	if reported.HostConfig.Runtime != "oci" || reported.Config.Domainname != "" || len(reported.HostConfig.Ulimits) != 2 { //nolint:staticcheck
+		t.Errorf("the reported container was modified")
+	}
+}
+
+func TestPodmanContainerForState_reportsDrift(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{
+		"runtime":       "crun",
+		"memory":        256,
+		"memory_swap":   -1,
+		"security_opts": []interface{}{"label=disable"},
+		"capabilities": []interface{}{
+			map[string]interface{}{
+				"add":  []interface{}{"NET_ADMIN"},
+				"drop": []interface{}{},
+			},
+		},
+	})
+
+	reported := podmanDefaultContainer()
+	reported.HostConfig.Runtime = "kata"                             //nolint:staticcheck
+	reported.HostConfig.Memory = 256 * 1024 * 1024                   //nolint:staticcheck
+	reported.HostConfig.MemorySwap = 1024 * 1024 * 1024              //nolint:staticcheck
+	reported.HostConfig.SecurityOpt = []string{"seccomp=unconfined"} //nolint:staticcheck
+	reported.HostConfig.CapAdd = []string{"SYS_TIME"}                //nolint:staticcheck
+
+	got := podmanContainerForState(d, reported)
+	hostConfig := got.HostConfig //nolint:staticcheck
+
+	if hostConfig.Runtime != "kata" {
+		t.Errorf("unexpected runtime: %q", hostConfig.Runtime)
+	}
+	if hostConfig.MemorySwap != 1024*1024*1024 {
+		t.Errorf("unexpected memory swap: %d", hostConfig.MemorySwap)
+	}
+	if !reflect.DeepEqual(hostConfig.SecurityOpt, []string{"seccomp=unconfined"}) {
+		t.Errorf("unexpected security opts: %#v", hostConfig.SecurityOpt)
+	}
+	if !reflect.DeepEqual([]string(hostConfig.CapAdd), []string{"SYS_TIME"}) {
+		t.Errorf("unexpected added capabilities: %#v", hostConfig.CapAdd)
+	}
+}
+
+func TestPodmanContainerForState_import(t *testing.T) {
+	// nothing is configured when a container is imported
+	d := schema.TestResourceDataRaw(t, resourceDockerContainer().Schema, map[string]interface{}{})
+	d.SetId("ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641")
+
+	reported := podmanDefaultContainer()
+	reported.HostConfig.Tmpfs = map[string]string{"/t1": "rw,rprivate,nosuid,nodev,tmpcopyup"} //nolint:staticcheck
+	reported.Mounts = []container.MountPoint{
+		{Type: "volume", Name: "tftest-vol", Destination: "/vol", RW: true},
+	}
+
+	got := podmanContainerForState(d, reported)
+
+	// the container is reported as it is
+	if !reflect.DeepEqual(got.HostConfig, reported.HostConfig) { //nolint:staticcheck
+		t.Errorf("unexpected host config: %#v", got.HostConfig) //nolint:staticcheck
+	}
+	if !reflect.DeepEqual(got.Config, reported.Config) {
+		t.Errorf("unexpected config: %#v", got.Config)
+	}
+}
+
+func TestPodmanContainerCapabilities(t *testing.T) {
+	podmanAll := []string{"AUDIT_CONTROL", "AUDIT_READ", "BPF", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_TIME"}
+	podmanDefaultsDropped := []string{"DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"}
+
+	tests := []struct {
+		name           string
+		configuredAdd  []string
+		configuredDrop []string
+		reportedAdd    []string
+		reportedDrop   []string
+		wantConfigured bool
+	}{
+		{name: "all added, one dropped", configuredAdd: []string{"ALL"}, configuredDrop: []string{"CAP_SYS_ADMIN"}, reportedAdd: podmanAll, reportedDrop: []string{}, wantConfigured: true},
+		{name: "all added, the dropped one is reported as added", configuredAdd: []string{"ALL"}, configuredDrop: []string{"CAP_NET_ADMIN"}, reportedAdd: podmanAll, reportedDrop: []string{}},
+		{name: "spelling", configuredAdd: []string{"cap_net_admin", "SYS_TIME"}, configuredDrop: []string{"chown", "CAP_KILL", "NET_RAW"}, reportedAdd: []string{"NET_ADMIN", "SYS_TIME"}, reportedDrop: []string{"CHOWN", "KILL"}, wantConfigured: true},
+		{name: "all dropped, a default one added", configuredAdd: []string{"CHOWN"}, configuredDrop: []string{"ALL"}, reportedAdd: []string{}, reportedDrop: podmanDefaultsDropped, wantConfigured: true},
+		{name: "all dropped, the added one is reported as dropped", configuredAdd: []string{"KILL"}, configuredDrop: []string{"ALL"}, reportedAdd: []string{}, reportedDrop: podmanDefaultsDropped},
+		{name: "nothing reported", configuredAdd: []string{"CHOWN"}, configuredDrop: []string{"MKNOD"}, reportedAdd: nil, reportedDrop: nil, wantConfigured: true},
+		{name: "another capability added", configuredAdd: []string{"NET_ADMIN"}, reportedAdd: []string{"NET_ADMIN", "SYS_TIME"}},
+		{name: "another capability dropped", configuredAdd: []string{"NET_ADMIN"}, configuredDrop: []string{"KILL"}, reportedAdd: []string{"NET_ADMIN"}, reportedDrop: []string{"CHOWN", "KILL"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			gotAdd, gotDrop := podmanContainerCapabilities(test.configuredAdd, test.configuredDrop, test.reportedAdd, test.reportedDrop)
+			wantAdd, wantDrop := test.reportedAdd, test.reportedDrop
+			if test.wantConfigured {
+				wantAdd, wantDrop = test.configuredAdd, test.configuredDrop
+			}
+			if !reflect.DeepEqual(gotAdd, wantAdd) || !reflect.DeepEqual(gotDrop, wantDrop) {
+				t.Fatalf("expected add %v and drop %v, got add %v and drop %v", wantAdd, wantDrop, gotAdd, gotDrop)
+			}
+		})
+	}
+}
+
+func TestPodmanContainerSecurityOpts(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured []string
+		reported   []string
+		privileged bool
+		want       []string
+	}{
+		{name: "equal", configured: []string{"label=disable"}, reported: []string{"label=disable"}, want: []string{"label=disable"}},
+		{name: "spelling and order", configured: []string{"apparmor=unconfined", "no-new-privileges:true"}, reported: []string{"no-new-privileges", "apparmor=unconfined"}, want: []string{"apparmor=unconfined", "no-new-privileges:true"}},
+		{name: "privileged", configured: []string{"label=disable"}, reported: []string{"label=disable", "unmask=all"}, privileged: true, want: []string{"label=disable"}},
+		{name: "unmask without privileged", configured: []string{"label=disable"}, reported: []string{"label=disable", "unmask=all"}, want: []string{"label=disable", "unmask=all"}},
+		{name: "missing", configured: []string{"label=disable", "seccomp=unconfined"}, reported: []string{"label=disable"}, want: []string{"label=disable"}},
+		{name: "different", configured: []string{"label=disable"}, reported: []string{"seccomp=unconfined"}, want: []string{"seccomp=unconfined"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := podmanContainerSecurityOpts(test.configured, test.reported, test.privileged)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("expected %v, got %v", test.want, got)
+			}
+		})
+	}
+}
+
+func TestPodmanUnappliedUlimits(t *testing.T) {
+	configured := []*units.Ulimit{
+		{Name: "nofile", Soft: 2000, Hard: 4000},
+		{Name: "nproc", Soft: 512, Hard: 1024},
+		{Name: "core", Soft: 0, Hard: 0},
+	}
+	reported := []*units.Ulimit{
+		{Name: "RLIMIT_NOFILE", Soft: 2000, Hard: 4000},
+		{Name: "RLIMIT_NPROC", Soft: 19512, Hard: 19512},
+	}
+
+	if got, want := podmanUnappliedUlimits(configured, reported), []string{"core", "nproc"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+	if got := podmanUnappliedUlimits(nil, reported); len(got) != 0 {
+		t.Fatalf("expected no unapplied ulimits, got %v", got)
+	}
+}
+
+func TestPodmanContainerDevices(t *testing.T) {
+	configured := []container.DeviceMapping{
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero_test", CgroupPermissions: "rwm"},
+		{PathOnHost: "/dev/null", PathInContainer: "/dev/null", CgroupPermissions: "r"},
+	}
+
+	// rootful Podman does not report the permissions
+	rootful := []container.DeviceMapping{
+		{PathOnHost: "/dev/null", PathInContainer: "/dev/null"},
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/other"},
+		{PathOnHost: "/dev/full", PathInContainer: "/dev/full"},
+	}
+	want := []container.DeviceMapping{
+		{PathOnHost: "/dev/null", PathInContainer: "/dev/null", CgroupPermissions: "r"},
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/other", CgroupPermissions: "rwm"},
+		{PathOnHost: "/dev/full", PathInContainer: "/dev/full"},
+	}
+	if got := podmanContainerDevices(configured, rootful); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected %#v, got %#v", want, got)
+	}
+
+	// rootless Podman does not report the devices
+	if got := podmanContainerDevices(configured, []container.DeviceMapping{}); !reflect.DeepEqual(got, configured) {
+		t.Fatalf("expected the configured devices, got %#v", got)
+	}
+}
+
+func TestPodmanContainerCreateWarnings(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{
+		"domainname": "example.org",
+		"ulimit": []interface{}{
+			map[string]interface{}{"name": "nofile", "soft": 2000, "hard": 4000},
+		},
+	})
+
+	diags := podmanContainerCreateWarnings(d, podmanDefaultContainer())
+	if len(diags) != 1 || diags[0].Severity != diag.Warning {
+		t.Fatalf("expected one warning, got %#v", diags)
+	}
+	if want := `Podman did not apply the following settings of the container 'tf-test': domainname, ulimit "nofile"`; diags[0].Detail != want {
+		t.Fatalf("expected the detail %q, got %q", want, diags[0].Detail)
+	}
+
+	applied := podmanDefaultContainer()
+	applied.Config.Domainname = "example.org"
+	applied.HostConfig.Ulimits = []*units.Ulimit{{Name: "RLIMIT_NOFILE", Soft: 2000, Hard: 4000}} //nolint:staticcheck
+	if diags := podmanContainerCreateWarnings(d, applied); len(diags) != 0 {
+		t.Fatalf("expected no warnings, got %#v", diags)
+	}
+
+	if diags := podmanContainerCreateWarnings(testContainerResourceData(t, map[string]interface{}{}), podmanDefaultContainer()); len(diags) != 0 {
+		t.Fatalf("expected no warnings for a default container, got %#v", diags)
+	}
+}
 
 func TestPodmanSupportsContainerUpdate(t *testing.T) {
 	tests := map[string]bool{

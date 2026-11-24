@@ -631,3 +631,157 @@ func containerHasHealthcheck(c container.InspectResponse) bool {
 
 	return c.Config != nil && c.Config.Healthcheck != nil && len(c.Config.Healthcheck.Test) > 0
 }
+
+// containerImageForState returns the value of the 'image' attribute for a container.
+//
+// Docker reports the image exactly as it was passed when the container was created. Podman always
+// reports the fully qualified name of the image, no matter whether the container was created from
+// a short name ('busybox:1.35.0' is reported as 'docker.io/library/busybox:1.35.0'), a digest or an
+// image ID. The configured value is kept if it is another spelling of the reported name or, if
+// resolveImageID is given, resolves to the image of the container. resolveImageID is only passed for
+// Podman and returns the ID of the image with the given name, or an empty string.
+func containerImageForState(configured string, c container.InspectResponse, resolveImageID func(image string) string) string {
+	// If the configured value begins with sha256: then we need to use {{ .Image }} value.
+	// If not, we can use Config.Image
+	// See https://github.com/kreuzwerker/terraform-provider-docker/issues/426#issuecomment-2828954974 for more details
+	if strings.HasPrefix(configured, "sha256:") {
+		return c.Image //nolint:staticcheck
+	}
+	if configured != "" && imageNamesEqual(configured, c.Config.Image) {
+		return configured
+	}
+	if resolveImageID != nil {
+		// Nothing is configured when a container is imported. The name Podman reports is not what
+		// the container was created from, so the image ID is used, as the attribute is documented.
+		if configured == "" {
+			return c.Image //nolint:staticcheck
+		}
+		if imageID := resolveImageID(configured); imageID != "" && imageID == c.Image { //nolint:staticcheck
+			return configured
+		}
+	}
+
+	return c.Config.Image
+}
+
+// linuxSignals are the numbers of the signals on Linux, the platform of the containers.
+// They do not depend on the platform Terraform runs on.
+var linuxSignals = map[string]int{
+	"HUP": 1, "INT": 2, "QUIT": 3, "ILL": 4, "TRAP": 5, "ABRT": 6, "IOT": 6, "BUS": 7, "FPE": 8,
+	"KILL": 9, "USR1": 10, "SEGV": 11, "USR2": 12, "PIPE": 13, "ALRM": 14, "TERM": 15, "STKFLT": 16,
+	"CHLD": 17, "CLD": 17, "CONT": 18, "STOP": 19, "TSTP": 20, "TTIN": 21, "TTOU": 22, "URG": 23,
+	"XCPU": 24, "XFSZ": 25, "VTALRM": 26, "PROF": 27, "WINCH": 28, "IO": 29, "POLL": 29, "PWR": 30,
+	"SYS": 31, "RTMIN": 34, "RTMAX": 64,
+}
+
+// parseLinuxSignal returns the number of a signal which is given by its number ('15') or
+// its name with or without the 'SIG' prefix ('SIGTERM', 'term', 'RTMIN+3').
+func parseLinuxSignal(rawSignal string) (int, bool) {
+	rawSignal = strings.TrimSpace(rawSignal)
+	if number, err := strconv.Atoi(rawSignal); err == nil {
+		return number, number > 0
+	}
+
+	name := strings.TrimPrefix(strings.ToUpper(rawSignal), "SIG")
+	offset := 0
+	if index := strings.IndexAny(name, "+-"); index > 0 {
+		parsedOffset, err := strconv.Atoi(name[index:])
+		if err != nil {
+			return 0, false
+		}
+		offset = parsedOffset
+		name = name[:index]
+		if name != "RTMIN" && name != "RTMAX" {
+			return 0, false
+		}
+	}
+
+	number, ok := linuxSignals[name]
+	if !ok {
+		return 0, false
+	}
+
+	return number + offset, true
+}
+
+// stopSignalForState returns the value of the 'stop_signal' attribute for a container. Docker reports
+// the signal as it was configured, Podman reports its number ('15' for 'SIGTERM'). The configured
+// value is kept if it is another spelling of the reported signal.
+func stopSignalForState(configured string, reported string) string {
+	if configured == "" || configured == reported {
+		return reported
+	}
+
+	configuredSignal, configuredOk := parseLinuxSignal(configured)
+	reportedSignal, reportedOk := parseLinuxSignal(reported)
+	if configuredOk && reportedOk && configuredSignal == reportedSignal {
+		return configured
+	}
+
+	return reported
+}
+
+// canonicalCapability returns a capability in upper case without the 'CAP_' prefix, so capabilities can be
+// compared independently of their spelling: 'cap_net_admin', 'NET_ADMIN' and 'CAP_NET_ADMIN' are the same capability.
+func canonicalCapability(capability string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(capability)), "CAP_")
+}
+
+// canonicalCapabilities returns the capabilities in their canonical spelling and
+// whether they contain all capabilities ('ALL').
+func canonicalCapabilities(capabilities []string) (map[string]struct{}, bool) {
+	canonical := make(map[string]struct{}, len(capabilities))
+	all := false
+	for _, capability := range capabilities {
+		capability = canonicalCapability(capability)
+		if capability == "ALL" {
+			all = true
+		}
+		canonical[capability] = struct{}{}
+	}
+
+	return canonical, all
+}
+
+// configuredContainerCapabilities returns the capabilities of the 'capabilities' block.
+// It returns false if the block is not set.
+func configuredContainerCapabilities(d *schema.ResourceData) ([]string, []string, bool) {
+	for _, rawCapabilities := range d.Get("capabilities").(*schema.Set).List() {
+		capabilities, ok := rawCapabilities.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		return stringSetToStringSlice(capabilities["add"].(*schema.Set)), stringSetToStringSlice(capabilities["drop"].(*schema.Set)), true
+	}
+
+	return nil, nil, false
+}
+
+// containerCapabilitiesForState returns the added and dropped capabilities for the 'capabilities' block.
+// The engines report the capabilities in their own spelling: Docker adds the 'CAP_' prefix ('CAP_NET_ADMIN'
+// for 'NET_ADMIN'), Podman removes it. The configured capabilities are kept if the reported ones only
+// differ in their spelling.
+func containerCapabilitiesForState(configuredAdd, configuredDrop, reportedAdd, reportedDrop []string) ([]string, []string) {
+	if capabilitiesEqual(configuredAdd, reportedAdd) && capabilitiesEqual(configuredDrop, reportedDrop) {
+		return configuredAdd, configuredDrop
+	}
+
+	return reportedAdd, reportedDrop
+}
+
+// capabilitiesEqual returns true if both lists contain the same capabilities, in any order and spelling.
+func capabilitiesEqual(a, b []string) bool {
+	canonicalA, _ := canonicalCapabilities(a)
+	canonicalB, _ := canonicalCapabilities(b)
+	if len(canonicalA) != len(canonicalB) {
+		return false
+	}
+	for capability := range canonicalA {
+		if _, ok := canonicalB[capability]; !ok {
+			return false
+		}
+	}
+
+	return true
+}
