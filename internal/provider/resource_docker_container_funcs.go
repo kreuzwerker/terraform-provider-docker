@@ -655,7 +655,18 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 		}
 	}
 
-	return resourceDockerContainerRead(ctx, d, meta)
+	var diags diag.Diagnostics
+	if isPodman(ctx, meta) {
+		// Podman accepts some settings without applying them
+		createdContainer, err := client.ContainerInspect(ctx, retContainer.ID)
+		if err != nil {
+			log.Printf("[WARN] failed to inspect the created container '%s': %s", retContainer.ID, err)
+		} else {
+			diags = append(diags, podmanContainerCreateWarnings(d, createdContainer)...)
+		}
+	}
+
+	return append(diags, resourceDockerContainerRead(ctx, d, meta)...)
 }
 
 func copyContainerLogs(dst io.Writer, reader io.Reader, tty bool) error {
@@ -784,6 +795,12 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	jsonObj, _ := json.MarshalIndent(container, "", "\t")
 	log.Printf("[DEBUG] Docker container inspect from stateFunc: %s", jsonObj)
 
+	// Podman reports some settings differently from Docker although they are as configured
+	podman := isPodman(ctx, meta)
+	if podman {
+		container = podmanContainerForState(d, container)
+	}
+
 	// Read Network Settings
 	if container.NetworkSettings != nil {
 		d.Set("bridge", container.NetworkSettings.Bridge)
@@ -838,15 +855,19 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	// "must_run" can't be imported
 	// container_logs
 
-	// get image value from plan. If it begins with sha256: then we need to use {{ .Image }} value
-	//  If not, we can use Config.Image
-	// See https://github.com/kreuzwerker/terraform-provider-docker/issues/426#issuecomment-2828954974 for more details
-	imageValue := d.Get("image").(string)
-	if strings.HasPrefix(imageValue, "sha256:") {
-		d.Set("image", container.Image)
-	} else {
-		d.Set("image", container.Config.Image)
+	// get image value from plan and keep it if it still describes the image of the container
+	var resolveImageID func(image string) string
+	if podman {
+		resolveImageID = func(image string) string {
+			inspectedImage, err := client.ImageInspect(ctx, image)
+			if err != nil {
+				log.Printf("[DEBUG] failed to inspect the image '%s' of container '%s': %s", image, d.Id(), err)
+				return ""
+			}
+			return inspectedImage.ID
+		}
 	}
+	d.Set("image", containerImageForState(d.Get("image").(string), container, resolveImageID))
 
 	d.Set("hostname", container.Config.Hostname)
 	d.Set("domainname", container.Config.Domainname)
@@ -873,10 +894,15 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("working_dir", container.Config.WorkingDir)
 	if len(container.HostConfig.CapAdd) > 0 || len(container.HostConfig.CapDrop) > 0 {
 		// TODO implement DiffSuppressFunc
+		capAdd, capDrop := []string(container.HostConfig.CapAdd), []string(container.HostConfig.CapDrop)
+		if configuredAdd, configuredDrop, ok := configuredContainerCapabilities(d); ok {
+			// keep the configured spelling of the capabilities
+			capAdd, capDrop = containerCapabilitiesForState(configuredAdd, configuredDrop, capAdd, capDrop)
+		}
 		d.Set("capabilities", []interface{}{
 			map[string]interface{}{
-				"add":  container.HostConfig.CapAdd,
-				"drop": container.HostConfig.CapDrop,
+				"add":  capAdd,
+				"drop": capDrop,
 			},
 		})
 	}
@@ -981,7 +1007,7 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("group_add", container.HostConfig.GroupAdd)
 	d.Set("tty", container.Config.Tty)
 	d.Set("stdin_open", container.Config.OpenStdin)
-	d.Set("stop_signal", container.Config.StopSignal)
+	d.Set("stop_signal", stopSignalForState(d.Get("stop_signal").(string), container.Config.StopSignal))
 	d.Set("stop_timeout", container.Config.StopTimeout)
 
 	return nil

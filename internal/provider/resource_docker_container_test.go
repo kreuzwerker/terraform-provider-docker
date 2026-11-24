@@ -331,6 +331,18 @@ func TestAccDockerContainer_sysctls(t *testing.T) {
 	var c container.InspectResponse
 
 	testCheck := func(*terraform.State) error {
+		// Podman does not report the sysctls of a container, so the kernel parameter is read in the container
+		if testAccIsPodman(t) {
+			out, err := testAccContainerCLI(t, "exec", c.ID, "cat", "/proc/sys/net/ipv4/ip_forward").Output()
+			if err != nil {
+				return fmt.Errorf("Unable to read the sysctl net.ipv4.ip_forward in the container: %s", err)
+			}
+			if value := strings.TrimSpace(string(out)); value != "1" {
+				return fmt.Errorf("Bad value for sysctl net.ipv4.ip_forward: expected 1, got %s", value)
+			}
+			return nil
+		}
+
 		if len(c.HostConfig.Sysctls) != 1 {
 			return fmt.Errorf("Incorrect number of sysctls: expected 1, got %d", len(c.HostConfig.Sysctls))
 		}
@@ -355,7 +367,12 @@ func TestAccDockerContainer_sysctls(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "sysctls.net.ipv4.ip_forward", "1"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerSysctlsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -669,7 +686,11 @@ func TestAccDockerContainer_customized(t *testing.T) {
 	}
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t); testAccCheckSwapLimit(t) },
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfPodman(t, podmanCustomizedContainerReason)
+			testAccCheckSwapLimit(t)
+		},
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -683,6 +704,11 @@ func TestAccDockerContainer_customized(t *testing.T) {
 		},
 	})
 }
+
+// podmanCustomizedContainerReason is the reason to skip TestAccDockerContainer_customized on Podman.
+// TestAccDockerContainer_noDriftRuntime covers the same attributes on both engines.
+const podmanCustomizedContainerReason = "the test uses settings only Docker accepts, e.g. the user namespace mode 'testuser:231072:65536' " +
+	"('unrecognized namespace mode' on Podman), and compares the raw response of the engine, which Podman spells differently"
 
 func testAccCheckSwapLimit(t *testing.T) {
 	ctx := context.Background()
@@ -1133,7 +1159,12 @@ func TestAccDockerContainer_device(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "devices.#", "2"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerDeviceConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1472,6 +1503,10 @@ func TestAccDockerContainer_healthcheck(t *testing.T) {
 					testCheck,
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerHealthcheckConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1505,7 +1540,12 @@ func TestAccDockerContainer_nameattrnochange(t *testing.T) {
 				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerimageId"), "busybox:1.35.0"),
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
+					resource.TestCheckResourceAttr("docker_container.foo", "image", "busybox:1.35.0"),
 				),
+			},
+			{
+				Config:   fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerimageId"), "busybox:1.35.0"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1523,6 +1563,10 @@ func TestAccDockerContainer_cpus(t *testing.T) {
 					testAccContainerRunning("docker_container.foo", &c),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerCpus"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1538,6 +1582,10 @@ func TestAccDockerContainer_nostart(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerNotRunning("docker_container.foo", &c),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoStartConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1599,6 +1647,10 @@ func TestAccDockerContainer_exitcode(t *testing.T) {
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 					resource.TestCheckResourceAttr("docker_container.foo", "exit_code", "123"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerExitCodeConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1759,6 +1811,118 @@ func TestAccDockerContainer_dualstackaddress(t *testing.T) {
 					testCheck,
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 				),
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftRuntime checks that the settings of a container which the
+// engines report in their own way do not cause a diff: the image, capabilities, security options,
+// log options, stop signal, ulimits, sysctls, resource limits and the like.
+func TestAccDockerContainer_noDriftRuntime(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+
+	// the runtimes the engines use by default
+	runtime := "runc"
+	if testAccRunsOnPodman(t) {
+		runtime = "crun"
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftRuntimeConfig"), fmt.Sprintf("runtime = %q", runtime))
+
+	testCheck := func(*terraform.State) error {
+		if c.Config.User != "1000:1000" {
+			return fmt.Errorf("Container has wrong user: %s", c.Config.User)
+		}
+		if c.HostConfig.Memory != 256*1024*1024 {
+			return fmt.Errorf("Container has wrong memory setting: %d", c.HostConfig.Memory)
+		}
+		if c.HostConfig.NanoCPUs != 500000000 {
+			return fmt.Errorf("Container has wrong cpus setting: %d", c.HostConfig.NanoCPUs)
+		}
+		if c.HostConfig.Init == nil || !*c.HostConfig.Init {
+			return fmt.Errorf("Container has no init process")
+		}
+		if c.Config.Labels["env"] != "test" {
+			return fmt.Errorf("Container does not have the correct labels: %v", c.Config.Labels)
+		}
+		foundEnv := false
+		for _, env := range c.Config.Env {
+			if env == "FOO=bar" {
+				foundEnv = true
+			}
+		}
+		if !foundEnv {
+			return fmt.Errorf("Container does not have the correct environment: %v", c.Config.Env)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "image", "busybox:1.35.0"),
+					resource.TestCheckResourceAttr(resourceName, "hostname", "tftest-host"),
+					resource.TestCheckResourceAttr(resourceName, "domainname", "example.org"),
+					resource.TestCheckResourceAttr(resourceName, "user", "1000:1000"),
+					resource.TestCheckResourceAttr(resourceName, "working_dir", "/tmp"),
+					resource.TestCheckResourceAttr(resourceName, "dns.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "dns_opts.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "dns_search.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "capabilities.#", "1"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.add.*", "NET_ADMIN"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.add.*", "CAP_SYS_TIME"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.drop.*", "CAP_CHOWN"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.drop.*", "MKNOD"),
+					resource.TestCheckResourceAttr(resourceName, "security_opts.#", "2"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "security_opts.*", "no-new-privileges:true"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "security_opts.*", "apparmor=unconfined"),
+					resource.TestCheckResourceAttr(resourceName, "log_driver", "json-file"),
+					resource.TestCheckResourceAttr(resourceName, "log_opts.max-size", "10m"),
+					resource.TestCheckResourceAttr(resourceName, "runtime", runtime),
+					resource.TestCheckResourceAttr(resourceName, "stop_signal", "SIGQUIT"),
+					resource.TestCheckResourceAttr(resourceName, "stop_timeout", "7"),
+					resource.TestCheckResourceAttr(resourceName, "init", "true"),
+					resource.TestCheckResourceAttr(resourceName, "restart", "on-failure"),
+					resource.TestCheckResourceAttr(resourceName, "max_retry_count", "3"),
+					resource.TestCheckResourceAttr(resourceName, "shm_size", "128"),
+					resource.TestCheckResourceAttr(resourceName, "memory", "256"),
+					resource.TestCheckResourceAttr(resourceName, "memory_swap", "512"),
+					resource.TestCheckResourceAttr(resourceName, "memory_reservation", "128"),
+					resource.TestCheckResourceAttr(resourceName, "cpu_shares", "512"),
+					resource.TestCheckResourceAttr(resourceName, "ipc_mode", "private"),
+					resource.TestCheckResourceAttr(resourceName, "ulimit.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "sysctls.net.ipv4.ip_unprivileged_port_start", "80"),
+					resource.TestCheckResourceAttr(resourceName, "healthcheck.0.interval", "5s"),
+					resource.TestCheckResourceAttr(resourceName, "healthcheck.0.retries", "3"),
+					resource.TestCheckResourceAttrPair("docker_container.digest", "image", "docker_image.foo", "repo_digest"),
+					resource.TestCheckResourceAttr("docker_container.digest", "memory_swap", "-1"),
+					resource.TestCheckResourceAttr("docker_container.digest", "stop_signal", "9"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "image", "busybox:1.35.0"),
+					resource.TestCheckResourceAttr(resourceName, "stop_signal", "SIGQUIT"),
+					resource.TestCheckResourceAttr(resourceName, "runtime", runtime),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
 			},
 		},
 	})
