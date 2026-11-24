@@ -226,6 +226,20 @@ func stringMapsEqual(a, b map[string]string) bool {
 	return true
 }
 
+// podmanUnsupportedNetworkSetting returns the setting which makes a network a swarm-scoped one,
+// which Podman cannot create: the 'overlay' driver and the ingress routing-mesh.
+// It is empty if the network is not swarm-scoped.
+func podmanUnsupportedNetworkSetting(driver string, ingress bool) string {
+	if driver == "overlay" {
+		return `driver = "overlay" of docker_network`
+	}
+	if ingress {
+		return "ingress = true of docker_network"
+	}
+
+	return ""
+}
+
 // podmanIgnoredNetworkSettings returns the configured settings of a network which Podman accepts
 // but silently ignores. They are kept in the state as configured, so they do not cause a diff.
 func podmanIgnoredNetworkSettings(d *schema.ResourceData) []string {
@@ -233,9 +247,6 @@ func podmanIgnoredNetworkSettings(d *schema.ResourceData) []string {
 
 	if d.Get("attachable").(bool) {
 		ignored = append(ignored, "attachable")
-	}
-	if d.Get("ingress").(bool) {
-		ignored = append(ignored, "ingress")
 	}
 	if ipamDriver := d.Get("ipam_driver").(string); ipamDriver != "" && ipamDriver != "default" {
 		ignored = append(ignored, "ipam_driver")
@@ -281,7 +292,14 @@ func podmanNetworkCreateWarnings(d *schema.ResourceData, createWarning string) d
 // more than what was configured, although the configuration still describes the network: generated
 // gateways and subnets in 'ipam_config' and the Podman spelling of translated 'options'.
 // Without it, every such network would be replaced, e.g. after it was imported. Docker is not affected.
+// Swarm-scoped networks are rejected on Podman, so they fail at plan time.
 func resourceDockerNetworkCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if subject := podmanUnsupportedNetworkSetting(d.Get("driver").(string), d.Get("ingress").(bool)); subject != "" {
+		if err := podmanUnsupportedError(ctx, meta, subject, podmanNoSwarmModeReason); err != nil {
+			return err
+		}
+	}
+
 	// nothing to compare to if the network is about to be created
 	if d.Id() == "" {
 		return nil

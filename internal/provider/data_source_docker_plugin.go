@@ -73,6 +73,10 @@ func getDataSourcePluginKey(d *schema.ResourceData) (string, error) {
 }
 
 func dataSourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		return diags
+	}
+
 	key, err := getDataSourcePluginKey(d)
 	if err != nil {
 		return diag.FromErr(err)
@@ -83,7 +87,7 @@ func dataSourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, met
 	}
 	plugin, _, err := client.PluginInspectWithRaw(ctx, key)
 	if err != nil {
-		return diag.Errorf("inspect a Docker plugin "+key+": %w", err)
+		return diag.Errorf("inspect a Docker plugin %s: %s", key, err)
 	}
 
 	setDockerPlugin(d, plugin)

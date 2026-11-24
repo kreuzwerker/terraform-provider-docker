@@ -20,6 +20,7 @@ func resourceDockerConfig() *schema.Resource {
 		CreateContext: resourceDockerConfigCreate,
 		ReadContext:   resourceDockerConfigRead,
 		DeleteContext: resourceDockerConfigDelete,
+		CustomizeDiff: podmanUnsupportedCustomizeDiff("docker_config", podmanNoSwarmModeReason),
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -59,6 +60,10 @@ func resourceDockerConfig() *schema.Resource {
 }
 
 func resourceDockerConfigCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
@@ -88,6 +93,10 @@ func resourceDockerConfigCreate(ctx context.Context, d *schema.ResourceData, met
 }
 
 func resourceDockerConfigRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
@@ -140,6 +149,10 @@ func getConfigDataBytes(d *schema.ResourceData) ([]byte, error) {
 }
 
 func resourceDockerConfigDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))

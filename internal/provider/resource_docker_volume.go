@@ -33,6 +33,7 @@ func resourceDockerVolume() *schema.Resource {
 		ReadContext:   resourceDockerVolumeRead,
 		DeleteContext: resourceDockerVolumeDelete,
 		UpdateContext: resourceDockerVolumeUpdate,
+		CustomizeDiff: resourceDockerVolumeCustomizeDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -163,6 +164,18 @@ func resourceDockerVolume() *schema.Resource {
 	}
 }
 
+// podmanClusterVolumeSubject names the cluster (CSI) volumes in the error for Podman.
+const podmanClusterVolumeSubject = "the cluster block of docker_volume"
+
+// resourceDockerVolumeCustomizeDiff rejects cluster volumes on Podman at plan time, because they require Docker Swarm.
+func resourceDockerVolumeCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if len(d.Get("cluster").([]interface{})) == 0 {
+		return nil
+	}
+
+	return podmanUnsupportedError(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason)
+}
+
 func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
@@ -186,6 +199,9 @@ func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, met
 
 	// Handle cluster volume options
 	if v, ok := d.GetOk("cluster"); ok {
+		if diags := podmanUnsupportedDiag(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason); diags != nil {
+			return diags
+		}
 		if client.ClientVersion() < "1.42" {
 			return diag.Errorf("You have supplied a 'cluster' block for your docker_volume resource. This is supported starting with client version '1.42', but you have %s", client.ClientVersion())
 		}
