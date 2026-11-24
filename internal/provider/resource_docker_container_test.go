@@ -217,6 +217,10 @@ func TestAccDockerContainer_2networks_withmode(t *testing.T) {
 					resource.TestCheckResourceAttrSet("docker_container.bar", "network_data.0.gateway"),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainer2NetworksConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1333,6 +1337,10 @@ func TestAccDockerContainer_port(t *testing.T) {
 				),
 			},
 			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPortConfig"),
+				PlanOnly: true,
+			},
+			{
 				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerConfig"),
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
@@ -1706,6 +1714,13 @@ func TestAccDockerContainer_ipv4address(t *testing.T) {
 		if _, ok := networks["tf-test"]; !ok {
 			return fmt.Errorf("Container doesn't have a correct network")
 		}
+		// Podman does not report the IPAM config of an endpoint, only the resulting address
+		if testAccIsPodman(t) {
+			if address := c.NetworkSettings.Networks["tf-test"].IPAddress; address != "10.0.1.123" {
+				return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", address)
+			}
+			return nil
+		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig == nil {
 			return fmt.Errorf("Container doesn't have a correct IPAM config")
 		}
@@ -1728,6 +1743,10 @@ func TestAccDockerContainer_ipv4address(t *testing.T) {
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 					resource.TestCheckResourceAttrSet("docker_container.foo", "network_data.0.mac_address"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNetworksIPv4AddressConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1787,13 +1806,25 @@ func TestAccDockerContainer_dualstackaddress(t *testing.T) {
 		if _, ok := networks["tf-test"]; !ok {
 			return fmt.Errorf("Container doesn't have a correct network")
 		}
+		// Podman does not report the IPAM config of an endpoint, only the resulting addresses
+		if testAccIsPodman(t) {
+			endpoint := c.NetworkSettings.Networks["tf-test"]
+			if endpoint.IPAddress != "10.0.1.123" {
+				return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", endpoint.IPAddress)
+			}
+			if endpoint.GlobalIPv6Address != "fd00::123" {
+				return fmt.Errorf("Container doesn't have a correct IPv6 address: %s", endpoint.GlobalIPv6Address)
+			}
+			return nil
+		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig == nil {
 			return fmt.Errorf("Container doesn't have a correct IPAM config")
 		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv4Address != "10.0.1.123" {
 			return fmt.Errorf("Container doesn't have a correct IPv4 address")
 		}
-		if c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv6Address != "fd00:0:0:0::123" {
+		// newer versions of Docker report the address in its compressed form
+		if !ipAddressesEqual(c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv6Address, "fd00:0:0:0::123") {
 			return fmt.Errorf("Container doesn't have a correct IPv6 address")
 		}
 
@@ -1811,6 +1842,10 @@ func TestAccDockerContainer_dualstackaddress(t *testing.T) {
 					testCheck,
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNetworksDualStackAddressConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1918,6 +1953,93 @@ func TestAccDockerContainer_noDriftRuntime(t *testing.T) {
 					resource.TestCheckResourceAttr(resourceName, "image", "busybox:1.35.0"),
 					resource.TestCheckResourceAttr(resourceName, "stop_signal", "SIGQUIT"),
 					resource.TestCheckResourceAttr(resourceName, "runtime", runtime),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftNetwork checks that the network modes, the networks
+// and the published ports of a container do not cause a diff.
+func TestAccDockerContainer_noDriftNetwork(t *testing.T) {
+	var c container.InspectResponse
+
+	// Docker reports the container of the network mode 'container:<name|id>' as it was passed,
+	// Podman always reports its ID and the provider resolves the configured name
+	sharedContainerAttribute := "id"
+	if testAccRunsOnPodman(t) {
+		sharedContainerAttribute = "name"
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftNetworkConfig"), sharedContainerAttribute)
+
+	testCheck := func(*terraform.State) error {
+		networks := c.NetworkSettings.Networks
+		if len(networks) != 2 {
+			return fmt.Errorf("Container is not connected to 2 networks: %v", networks)
+		}
+		endpoint, ok := networks["tftest-nodrift-2"]
+		if !ok {
+			return fmt.Errorf("Container is not connected to the network tftest-nodrift-2: %v", networks)
+		}
+		if endpoint.IPAddress != "10.94.2.10" {
+			return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", endpoint.IPAddress)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.mode", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.mode", "network_mode", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttr("docker_container.mode", "network_data.#", "2"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_mode", "bridge"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_data.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_data.0.network_name", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttrSet("docker_container.ports", "network_data.0.ip_address"),
+					resource.TestCheckResourceAttrSet("docker_container.ports", "network_data.0.mac_address"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.#", "3"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.internal", "53"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.external", "15353"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.ip", "127.0.0.1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.protocol", "udp"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.internal", "80"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.external", "18080"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.ip", "0.0.0.0"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.2.internal", "8080"),
+					testValueHigherEqualThan("docker_container.ports", "ports.2.external", 1024),
+					resource.TestCheckResourceAttr("docker_container.default", "network_mode", "bridge"),
+					resource.TestCheckResourceAttr("docker_container.default", "publish_all_ports", "true"),
+					resource.TestCheckResourceAttr("docker_container.host", "network_mode", "host"),
+					resource.TestCheckResourceAttr("docker_container.none", "network_mode", "none"),
+					resource.TestCheckResourceAttrWith("docker_container.shared", "network_mode", func(value string) error {
+						if !strings.HasPrefix(value, "container:") {
+							return fmt.Errorf("expected the network mode of another container, got %s", value)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_container.mode", "network_mode", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.#", "3"),
 				),
 			},
 			{

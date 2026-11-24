@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
 	"github.com/docker/go-units"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -29,6 +31,37 @@ var containerUpdatableAttributes = []string{
 	"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
 }
 
+// podmanContainerLookups resolves the names of a configuration to what Podman reports instead of them.
+// Each function returns an empty string if the name cannot be resolved.
+type podmanContainerLookups struct {
+	// networkName returns the name of the network with the given name or ID
+	networkName func(nameOrID string) string
+	// containerID returns the ID of the container with the given name or ID
+	containerID func(nameOrID string) string
+}
+
+// newPodmanContainerLookups returns the lookups which query the engine.
+func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client) podmanContainerLookups {
+	return podmanContainerLookups{
+		networkName: func(nameOrID string) string {
+			inspected, err := dockerClient.NetworkInspect(ctx, nameOrID, network.InspectOptions{})
+			if err != nil {
+				log.Printf("[DEBUG] failed to inspect the network '%s': %s", nameOrID, err)
+				return ""
+			}
+			return inspected.Name
+		},
+		containerID: func(nameOrID string) string {
+			inspected, err := dockerClient.ContainerInspect(ctx, nameOrID)
+			if err != nil {
+				log.Printf("[DEBUG] failed to inspect the container '%s': %s", nameOrID, err)
+				return ""
+			}
+			return inspected.ID
+		},
+	}
+}
+
 // podmanContainerForState returns the container as Docker would report it, for the settings the
 // Docker-compatible API of Podman reports differently although they are as configured:
 //
@@ -37,10 +70,11 @@ var containerUpdatableAttributes = []string{
 //   - 'runtime' is always reported as 'oci'
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
+//   - 'network_mode' is reported as 'bridge' for every network
 //
 // The configured value is only kept if what Podman reports does not contradict it. Everything
 // else is the truth of the engine, so a real drift is still detected. The given container is not modified.
-func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse) container.InspectResponse {
+func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse, lookups podmanContainerLookups) container.InspectResponse {
 	if c.ContainerJSONBase == nil || c.HostConfig == nil || c.Config == nil { //nolint:staticcheck
 		return c
 	}
@@ -99,6 +133,12 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 	if configuredDevices := d.Get("devices").(*schema.Set); configuredDevices.Len() > 0 {
 		hostConfig.Devices = podmanContainerDevices(deviceSetToDockerDevices(configuredDevices), hostConfig.Devices)
 	}
+
+	var networks map[string]*network.EndpointSettings
+	if c.NetworkSettings != nil {
+		networks = c.NetworkSettings.Networks
+	}
+	hostConfig.NetworkMode = container.NetworkMode(podmanContainerNetworkMode(d.Get("network_mode").(string), string(hostConfig.NetworkMode), networks, lookups))
 
 	return c
 }
@@ -226,6 +266,57 @@ func podmanContainerDevices(configured, reported []container.DeviceMapping) []co
 	}
 
 	return devices
+}
+
+// podmanContainerNetworkMode returns the network mode for the state. Podman reports 'bridge' for
+// every container which is attached to a network, also if the network mode is the name of a
+// user-defined network or 'default', and the ID of the container instead of its name for 'container:<name>'.
+// The configured mode is kept in these cases, as long as the container is attached to that network.
+func podmanContainerNetworkMode(configured string, reported string, networks map[string]*network.EndpointSettings, lookups podmanContainerLookups) string {
+	if configured == "" || configured == reported {
+		return reported
+	}
+
+	configuredMode := container.NetworkMode(configured)
+	switch {
+	case configuredMode.IsContainer():
+		reportedMode := container.NetworkMode(reported)
+		if !reportedMode.IsContainer() || lookups.containerID == nil {
+			return reported
+		}
+		if containerID := lookups.containerID(configuredMode.ConnectedContainer()); containerID != "" && containerID == reportedMode.ConnectedContainer() {
+			return configured
+		}
+	case reported != "bridge":
+		return reported
+	case configuredMode.IsDefault():
+		return configured
+	case configuredMode.IsUserDefined():
+		if podmanNetworksContain(networks, configured) {
+			return configured
+		}
+		if lookups.networkName != nil {
+			if networkName := lookups.networkName(configured); networkName != "" && podmanNetworksContain(networks, networkName) {
+				return configured
+			}
+		}
+	}
+
+	return reported
+}
+
+// podmanNetworksContain returns true if the networks of a container contain the network with the given name or ID.
+func podmanNetworksContain(networks map[string]*network.EndpointSettings, nameOrID string) bool {
+	if _, ok := networks[nameOrID]; ok {
+		return true
+	}
+	for _, endpoint := range networks {
+		if endpoint != nil && endpoint.NetworkID == nameOrID {
+			return true
+		}
+	}
+
+	return false
 }
 
 // podmanContainerCreateWarnings returns the warnings for the settings of a container which Podman

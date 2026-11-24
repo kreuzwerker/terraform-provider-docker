@@ -75,7 +75,7 @@ func TestPodmanContainerForState_defaults(t *testing.T) {
 	d := testContainerResourceData(t, map[string]interface{}{})
 	reported := podmanDefaultContainer()
 
-	got := podmanContainerForState(d, reported)
+	got := podmanContainerForState(d, reported, podmanContainerLookups{})
 
 	if !reflect.DeepEqual(got.HostConfig, reported.HostConfig) { //nolint:staticcheck
 		t.Fatalf("expected the host config of a default container to be unchanged, got %#v", got.HostConfig) //nolint:staticcheck
@@ -120,7 +120,7 @@ func TestPodmanContainerForState_keepsConfiguredSettings(t *testing.T) {
 	reported.HostConfig.CapAdd = []string{"AUDIT_CONTROL", "NET_ADMIN", "SYS_TIME"}                                   //nolint:staticcheck
 	reported.HostConfig.Devices = []container.DeviceMapping{{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero2"}} //nolint:staticcheck
 
-	got := podmanContainerForState(d, reported)
+	got := podmanContainerForState(d, reported, podmanContainerLookups{})
 	hostConfig := got.HostConfig //nolint:staticcheck
 
 	if got.Config.Domainname != "example.org" {
@@ -189,7 +189,7 @@ func TestPodmanContainerForState_reportsDrift(t *testing.T) {
 	reported.HostConfig.SecurityOpt = []string{"seccomp=unconfined"} //nolint:staticcheck
 	reported.HostConfig.CapAdd = []string{"SYS_TIME"}                //nolint:staticcheck
 
-	got := podmanContainerForState(d, reported)
+	got := podmanContainerForState(d, reported, podmanContainerLookups{})
 	hostConfig := got.HostConfig //nolint:staticcheck
 
 	if hostConfig.Runtime != "kata" {
@@ -206,6 +206,23 @@ func TestPodmanContainerForState_reportsDrift(t *testing.T) {
 	}
 }
 
+func TestPodmanContainerForState_network(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{"network_mode": "tftest-net"})
+
+	reported := podmanDefaultContainer()
+	reported.NetworkSettings.Networks = map[string]*network.EndpointSettings{
+		"tftest-net": {NetworkID: "tftest-net"},
+	}
+	if got := podmanContainerForState(d, reported, podmanContainerLookups{}); got.HostConfig.NetworkMode != "tftest-net" { //nolint:staticcheck
+		t.Errorf("unexpected network mode: %q", got.HostConfig.NetworkMode) //nolint:staticcheck
+	}
+
+	// the container is attached to another network
+	if got := podmanContainerForState(d, podmanDefaultContainer(), podmanContainerLookups{}); got.HostConfig.NetworkMode != "bridge" { //nolint:staticcheck
+		t.Errorf("unexpected network mode: %q", got.HostConfig.NetworkMode) //nolint:staticcheck
+	}
+}
+
 func TestPodmanContainerForState_import(t *testing.T) {
 	// nothing is configured when a container is imported
 	d := schema.TestResourceDataRaw(t, resourceDockerContainer().Schema, map[string]interface{}{})
@@ -217,7 +234,7 @@ func TestPodmanContainerForState_import(t *testing.T) {
 		{Type: "volume", Name: "tftest-vol", Destination: "/vol", RW: true},
 	}
 
-	got := podmanContainerForState(d, reported)
+	got := podmanContainerForState(d, reported, podmanContainerLookups{})
 
 	// the container is reported as it is
 	if !reflect.DeepEqual(got.HostConfig, reported.HostConfig) { //nolint:staticcheck
@@ -333,6 +350,61 @@ func TestPodmanContainerDevices(t *testing.T) {
 	// rootless Podman does not report the devices
 	if got := podmanContainerDevices(configured, []container.DeviceMapping{}); !reflect.DeepEqual(got, configured) {
 		t.Fatalf("expected the configured devices, got %#v", got)
+	}
+}
+
+func TestPodmanContainerNetworkMode(t *testing.T) {
+	lookups := podmanContainerLookups{
+		networkName: func(nameOrID string) string {
+			if nameOrID == "9f3ac1a2b4c5" {
+				return "tftest-net"
+			}
+			return ""
+		},
+		containerID: func(nameOrID string) string {
+			if nameOrID == "tftest-other" {
+				return "40cdc6e8efd8cb009b33bb862195b72419c9c90cae2bcd42b01be61290898ccb"
+			}
+			return ""
+		},
+	}
+	defaultNetwork := map[string]*network.EndpointSettings{"podman": {NetworkID: "podman"}}
+	userNetwork := map[string]*network.EndpointSettings{"tftest-net": {NetworkID: "tftest-net"}}
+
+	tests := []struct {
+		name       string
+		configured string
+		reported   string
+		networks   map[string]*network.EndpointSettings
+		want       string
+	}{
+		{name: "import", configured: "", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+		{name: "bridge", configured: "bridge", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+		{name: "default", configured: "default", reported: "bridge", networks: defaultNetwork, want: "default"},
+		{name: "host", configured: "host", reported: "host", want: "host"},
+		{name: "host changed", configured: "host", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+		{name: "slirp4netns changed", configured: "slirp4netns", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+		{name: "bridge changed", configured: "bridge", reported: "slirp4netns", want: "slirp4netns"},
+		{name: "network name", configured: "tftest-net", reported: "bridge", networks: userNetwork, want: "tftest-net"},
+		{name: "network ID", configured: "9f3ac1a2b4c5", reported: "bridge", networks: userNetwork, want: "9f3ac1a2b4c5"},
+		{name: "another network", configured: "tftest-net", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+		{name: "unknown network", configured: "tftest-gone", reported: "bridge", networks: userNetwork, want: "bridge"},
+		{name: "container name", configured: "container:tftest-other", reported: "container:40cdc6e8efd8cb009b33bb862195b72419c9c90cae2bcd42b01be61290898ccb", want: "container:tftest-other"},
+		{name: "another container", configured: "container:tftest-gone", reported: "container:40cdc6e8efd8cb009b33bb862195b72419c9c90cae2bcd42b01be61290898ccb", want: "container:40cdc6e8efd8cb009b33bb862195b72419c9c90cae2bcd42b01be61290898ccb"},
+		{name: "container changed", configured: "container:tftest-other", reported: "bridge", networks: defaultNetwork, want: "bridge"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := podmanContainerNetworkMode(test.configured, test.reported, test.networks, lookups); got != test.want {
+				t.Fatalf("expected %q, got %q", test.want, got)
+			}
+		})
+	}
+
+	// without lookups only the reported networks are compared
+	if got := podmanContainerNetworkMode("9f3ac1a2b4c5", "bridge", userNetwork, podmanContainerLookups{}); got != "bridge" {
+		t.Fatalf("expected the reported network mode without lookups, got %q", got)
 	}
 }
 

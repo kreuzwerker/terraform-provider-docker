@@ -431,7 +431,8 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	// But overwrite them with the future ones, if set
 	if v, ok := d.GetOk("networks_advanced"); ok {
 		if err := client.NetworkDisconnect(ctx, "bridge", retContainer.ID, false); err != nil {
-			if !containsIgnorableErrorMessage(err.Error(), "is not connected to the network bridge") {
+			// Podman words it "is not connected to network podman", its default network is not called "bridge"
+			if !containsIgnorableErrorMessage(err.Error(), "is not connected to the network bridge", "is not connected to network") {
 				return diag.Errorf("Unable to disconnect the default network: %s", err)
 			}
 		}
@@ -798,7 +799,7 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	// Podman reports some settings differently from Docker although they are as configured
 	podman := isPodman(ctx, meta)
 	if podman {
-		container = podmanContainerForState(d, container)
+		container = podmanContainerForState(d, container, newPodmanContainerLookups(ctx, client))
 	}
 
 	// Read Network Settings
