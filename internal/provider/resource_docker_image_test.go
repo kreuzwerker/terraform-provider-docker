@@ -132,6 +132,15 @@ func TestAccDockerImage_basic(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
+		// removing the image forcibly must neither stop nor remove the container which uses it
+		output, err := testAccContainerCLI(t, "inspect", "--format", "{{.State.Running}}", containerName).Output()
+		if err != nil {
+			t.Errorf("the Docker container %s does not exist anymore after its image was removed: %v", containerName, err)
+			return
+		}
+		if strings.TrimSpace(string(output)) != "true" {
+			t.Errorf("the Docker container %s is not running anymore after its image was removed", containerName)
+		}
 		if err := testAccContainerCLI(t, "stop", containerName).Run(); err != nil {
 			t.Logf("failed to stop the Docker container %s: %v", containerName, err)
 		}
@@ -154,6 +163,96 @@ func TestAccDockerImage_basic(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestMatchResourceAttr("docker_image.test", "repo_digest", imageRepoDigestRegexp),
 				),
+			},
+		},
+	})
+}
+
+// TestAccDockerImage_noDrift proves that images which are referred to by a short name, by a
+// fully qualified name and which are built locally do not show a diff after they were applied,
+// no matter how the engine spells their names, and that the triggers replace them.
+func TestAccDockerImage_noDrift(t *testing.T) {
+	ctx := context.Background()
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+	config := func(trigger string) string {
+		return fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageNoDrift"), trigger, buildContext, trigger)
+	}
+
+	var shortImageID, builtImageID string
+	rememberImageIDs := func(s *terraform.State) error {
+		shortImageID = s.RootModule().Resources["docker_image.short"].Primary.Attributes["image_id"]
+		builtImageID = s.RootModule().Resources["docker_image.built"].Primary.Attributes["image_id"]
+		return nil
+	}
+	checks := resource.ComposeTestCheckFunc(
+		// the digest of the manifest list in the spelling of the configured name, on every engine
+		resource.TestCheckResourceAttr("docker_image.short", "repo_digest", "busybox@sha256:e8e5cca392e3cf056fcdb3093e7ac2bf83fcf28b3bcf5818fe8ae71cf360c231"),
+		resource.TestCheckResourceAttr("data.docker_image.short", "repo_digest", "busybox@sha256:e8e5cca392e3cf056fcdb3093e7ac2bf83fcf28b3bcf5818fe8ae71cf360c231"),
+		resource.TestMatchResourceAttr("docker_image.short", "image_id", regexp.MustCompile(`^sha256:[A-Fa-f0-9]+$`)),
+		resource.TestCheckResourceAttrPair("data.docker_image.short", "id", "docker_image.short", "image_id"),
+		resource.TestMatchResourceAttr("docker_image.qualified", "repo_digest", regexp.MustCompile(`^(docker\.io/library/)?alpine@sha256:[A-Fa-f0-9]+$`)),
+		resource.TestMatchResourceAttr("docker_image.built", "image_id", regexp.MustCompile(`^sha256:[A-Fa-f0-9]+$`)),
+		resource.TestCheckResourceAttrPair("data.docker_image.built", "id", "docker_image.built", "image_id"),
+	)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		CheckDestroy: func(state *terraform.State) error {
+			return testAccDockerImageDestroy(ctx, state)
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("1"),
+				Check:  resource.ComposeTestCheckFunc(checks, rememberImageIDs),
+			},
+			{
+				Config:             config("1"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			{
+				// changing the triggers pulls and builds the images again
+				Config: config("2"),
+				Check: resource.ComposeTestCheckFunc(
+					checks,
+					func(s *terraform.State) error {
+						if imageID := s.RootModule().Resources["docker_image.short"].Primary.Attributes["image_id"]; imageID != shortImageID {
+							return fmt.Errorf("expected the pulled image to keep the ID %s, got %s", shortImageID, imageID)
+						}
+						if imageID := s.RootModule().Resources["docker_image.built"].Primary.Attributes["image_id"]; imageID == "" || builtImageID == "" {
+							return fmt.Errorf("expected the built image to have an ID, got '%s' after '%s'", imageID, builtImageID)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:             config("2"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+		},
+	})
+}
+
+// TestAccDockerImage_legacyBuilderSecretsOnPodman proves that the user gets a clear error instead
+// of an image without the secrets: the build endpoint of Podman has no BuildKit session.
+func TestAccDockerImage_legacyBuilderSecretsOnPodman(t *testing.T) {
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfNotPodman(t)
+		},
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageLegacyBuilderSecrets"), buildContext),
+				ExpectError: regexp.MustCompile(`build secrets are not supported by the legacy builder on Podman`),
 			},
 		},
 	})
