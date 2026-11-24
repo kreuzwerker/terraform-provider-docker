@@ -195,6 +195,47 @@ func testAccIsPodman(t *testing.T) bool {
 	return engine.IsPodman
 }
 
+// testAccRunsOnPodman returns true if the acceptance tests are enabled and run against Podman.
+// Unlike testAccIsPodman it needs no engine if the acceptance tests are disabled, so it can
+// be used to build the configuration of a test before resource.Test skips the test.
+func testAccRunsOnPodman(t *testing.T) bool {
+	t.Helper()
+
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		return false
+	}
+
+	return testAccIsPodman(t)
+}
+
+// testAccRunsOnRootlessPodman returns true if the acceptance tests are enabled and run against
+// rootless Podman, which cannot do everything rootful Podman can, e.g. pin a container to CPUs.
+func testAccRunsOnRootlessPodman(t *testing.T) bool {
+	t.Helper()
+
+	if !testAccRunsOnPodman(t) {
+		return false
+	}
+
+	ctx := context.Background()
+	client, err := testAccProviderConfig(t).MakeClient(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to create Docker client: %v", err)
+	}
+	info, err := client.Info(ctx)
+	if err != nil {
+		t.Fatalf("failed to get the info of the container engine: %s", err)
+	}
+
+	for _, securityOption := range info.SecurityOptions {
+		if securityOption == "name=rootless" {
+			return true
+		}
+	}
+
+	return false
+}
+
 // skipIfPodman skips the test if it runs against Podman, e.g. because it covers a
 // feature Podman does not support. Tests which are guarded by 'TF_ACC' must call it
 // in their 'PreCheck' after testAccPreCheck, so no engine is needed to skip them.
