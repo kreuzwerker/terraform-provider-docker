@@ -12,6 +12,7 @@ func resourceDockerPlugin() *schema.Resource {
 		ReadContext:   resourceDockerPluginRead,
 		UpdateContext: resourceDockerPluginUpdate,
 		DeleteContext: resourceDockerPluginDelete,
+		CustomizeDiff: podmanUnsupportedCustomizeDiff("docker_plugin", podmanNoPluginSupportReason),
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},

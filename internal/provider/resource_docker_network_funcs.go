@@ -30,6 +30,12 @@ func resourceDockerNetworkCreate(ctx context.Context, d *schema.ResourceData, me
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
 	}
 
+	if subject := podmanUnsupportedNetworkSetting(d.Get("driver").(string), d.Get("ingress").(bool)); subject != "" {
+		if diags := podmanUnsupportedDiag(ctx, meta, subject, podmanNoSwarmModeReason); diags != nil {
+			return diags
+		}
+	}
+
 	createOpts := network.CreateOptions{}
 	if v, ok := d.GetOk("labels"); ok {
 		createOpts.Labels = labelSetToMap(v.(*schema.Set))

@@ -17,6 +17,10 @@ import (
 )
 
 func resourceDockerPluginCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
@@ -37,7 +41,7 @@ func resourceDockerPluginCreate(ctx context.Context, d *schema.ResourceData, met
 	}
 	body, err := client.PluginInstall(ctx, alias, opts)
 	if err != nil {
-		return diag.Errorf("install a Docker plugin "+pluginName+": %w", err)
+		return diag.Errorf("install a Docker plugin %s: %s", pluginName, err)
 	}
 	_, _ = io.ReadAll(body)
 	key := pluginName
@@ -46,13 +50,17 @@ func resourceDockerPluginCreate(ctx context.Context, d *schema.ResourceData, met
 	}
 	plugin, _, err := client.PluginInspectWithRaw(ctx, key)
 	if err != nil {
-		return diag.Errorf("inspect a Docker plugin "+key+": %w", err)
+		return diag.Errorf("inspect a Docker plugin %s: %s", key, err)
 	}
 	setDockerPlugin(d, plugin)
 	return nil
 }
 
 func resourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
@@ -77,6 +85,10 @@ func resourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta 
 }
 
 func resourceDockerPluginDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
@@ -275,6 +287,10 @@ func pluginUpdate(ctx context.Context, d *schema.ResourceData, meta interface{})
 }
 
 func resourceDockerPluginUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		return diags
+	}
+
 	if err := pluginUpdate(ctx, d, meta); err != nil {
 		return diag.FromErr(err)
 	}
