@@ -22,6 +22,7 @@ func resourceDockerContainer() *schema.Resource {
 		ReadContext:   resourceDockerContainerRead,
 		UpdateContext: resourceDockerContainerUpdate,
 		DeleteContext: resourceDockerContainerDelete,
+		CustomizeDiff: resourceDockerContainerCustomizeDiff,
 		MigrateState:  resourceDockerContainerMigrateState,
 		SchemaVersion: 2,
 		Importer: &schema.ResourceImporter{

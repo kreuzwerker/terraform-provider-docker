@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -243,5 +244,95 @@ func TestDeviceCgroupRulesSchemaAndConversion(t *testing.T) {
 
 	if flattened := flattenDeviceCgroupRules([]string{"c 189:* rmw"}); !reflect.DeepEqual(flattened, []interface{}{"c 189:* rmw"}) {
 		t.Fatalf("unexpected device_cgroup_rules flattening: %#v", flattened)
+	}
+}
+
+func TestContainerHasHealthcheck(t *testing.T) {
+	healthcheck := &container.HealthConfig{Test: []string{"CMD", "true"}}
+
+	tests := []struct {
+		name   string
+		health *container.Health
+		config *container.HealthConfig
+		want   bool
+	}{
+		{name: "docker: no healthcheck", want: false},
+		{name: "docker: starting", health: &container.Health{Status: container.Starting}, config: healthcheck, want: true},
+		{name: "docker: healthcheck of the image", health: &container.Health{Status: container.Healthy}, want: true},
+		{name: "podman 4: no healthcheck", health: &container.Health{}, want: false},
+		{name: "podman 4: healthcheck without a status yet", health: &container.Health{}, config: healthcheck, want: true},
+		{name: "podman 4: disabled healthcheck", health: &container.Health{}, config: &container.HealthConfig{}, want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			inspect := container.InspectResponse{
+				ContainerJSONBase: &container.ContainerJSONBase{State: &container.State{Health: test.health}},
+				Config:            &container.Config{Healthcheck: test.config},
+			}
+			if got := containerHasHealthcheck(inspect); got != test.want {
+				t.Fatalf("expected %t, got %t", test.want, got)
+			}
+		})
+	}
+
+	if containerHasHealthcheck(container.InspectResponse{}) {
+		t.Fatalf("expected no healthcheck for an empty inspect response")
+	}
+}
+
+func TestExpandContainerMounts(t *testing.T) {
+	d := schema.TestResourceDataRaw(t, resourceDockerContainer().Schema, map[string]interface{}{
+		"name":  "tf-test",
+		"image": "busybox:1.35.0",
+		"mounts": []interface{}{
+			map[string]interface{}{
+				"type":           "volume",
+				"source":         "tftest-vol",
+				"target":         "/vol",
+				"read_only":      true,
+				"volume_options": []interface{}{map[string]interface{}{"no_copy": true, "driver_name": "local"}},
+			},
+			map[string]interface{}{
+				"type":         "bind",
+				"source":       "/tmp",
+				"target":       "/bind",
+				"bind_options": []interface{}{map[string]interface{}{"propagation": "rslave"}},
+			},
+			map[string]interface{}{
+				"type":          "tmpfs",
+				"target":        "/tmpfs",
+				"tmpfs_options": []interface{}{map[string]interface{}{"size_bytes": 1048576, "mode": 511}},
+			},
+		},
+	})
+
+	mounts := expandContainerMounts(d.Get("mounts").(*schema.Set))
+	if len(mounts) != 3 {
+		t.Fatalf("expected 3 mounts, got %#v", mounts)
+	}
+
+	for _, m := range mounts {
+		switch m.Type {
+		case mount.TypeVolume:
+			if m.Source != "tftest-vol" || m.Target != "/vol" || !m.ReadOnly || m.VolumeOptions == nil || !m.VolumeOptions.NoCopy ||
+				m.VolumeOptions.DriverConfig == nil || m.VolumeOptions.DriverConfig.Name != "local" || m.VolumeOptions.Subpath != "" {
+				t.Errorf("unexpected volume mount: %#v", m)
+			}
+		case mount.TypeBind:
+			if m.Source != "/tmp" || m.Target != "/bind" || m.ReadOnly || m.BindOptions == nil || m.BindOptions.Propagation != mount.PropagationRSlave {
+				t.Errorf("unexpected bind mount: %#v", m)
+			}
+		case mount.TypeTmpfs:
+			if m.Target != "/tmpfs" || m.TmpfsOptions == nil || m.TmpfsOptions.SizeBytes != 1048576 || m.TmpfsOptions.Mode != 0o777 {
+				t.Errorf("unexpected tmpfs mount: %#v", m)
+			}
+		default:
+			t.Errorf("unexpected mount: %#v", m)
+		}
+	}
+
+	if mounts := expandContainerMounts(nil); len(mounts) != 0 {
+		t.Fatalf("expected no mounts, got %#v", mounts)
 	}
 }

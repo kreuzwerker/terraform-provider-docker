@@ -16,12 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/docker/cli/opts"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/versions"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
@@ -204,84 +206,11 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	mounts := []mount.Mount{}
 
 	if value, ok := d.GetOk("mounts"); ok {
-		for _, rawMount := range value.(*schema.Set).List() {
-			rawMount := rawMount.(map[string]interface{})
-			mountType := mount.Type(rawMount["type"].(string))
-			mountInstance := mount.Mount{
-				Type:   mountType,
-				Target: rawMount["target"].(string),
-				Source: rawMount["source"].(string),
+		mounts = expandContainerMounts(value.(*schema.Set))
+		for _, mountInstance := range mounts {
+			if mountInstance.VolumeOptions != nil && mountInstance.VolumeOptions.Subpath != "" && versions.LessThan(client.ClientVersion(), "1.45") {
+				return diag.Errorf("Setting VolumeOptions.Subpath requires docker version 1.45 or higher")
 			}
-			if value, ok := rawMount["read_only"]; ok {
-				mountInstance.ReadOnly = value.(bool)
-			}
-
-			// QF1003: could use tagged switch on mountType
-			if mountType == mount.TypeBind { //nolint:staticcheck
-				if value, ok := rawMount["bind_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.BindOptions = &mount.BindOptions{}
-						for _, rawBindOptions := range value.([]interface{}) {
-							rawBindOptions := rawBindOptions.(map[string]interface{})
-							if value, ok := rawBindOptions["propagation"]; ok {
-								mountInstance.BindOptions.Propagation = mount.Propagation(value.(string))
-							}
-						}
-					}
-				}
-			} else if mountType == mount.TypeVolume {
-				if value, ok := rawMount["volume_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.VolumeOptions = &mount.VolumeOptions{}
-						for _, rawVolumeOptions := range value.([]interface{}) {
-							rawVolumeOptions := rawVolumeOptions.(map[string]interface{})
-							if value, ok := rawVolumeOptions["no_copy"]; ok {
-								mountInstance.VolumeOptions.NoCopy = value.(bool)
-							}
-							if value, ok := rawVolumeOptions["labels"]; ok {
-								mountInstance.VolumeOptions.Labels = labelSetToMap(value.(*schema.Set))
-							}
-							// because it is not possible to nest maps
-							if value, ok := rawVolumeOptions["driver_name"]; ok {
-								if mountInstance.VolumeOptions.DriverConfig == nil {
-									mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
-								}
-								mountInstance.VolumeOptions.DriverConfig.Name = value.(string)
-							}
-							if value, ok := rawVolumeOptions["driver_options"]; ok {
-								if mountInstance.VolumeOptions.DriverConfig == nil {
-									mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
-								}
-								mountInstance.VolumeOptions.DriverConfig.Options = mapTypeMapValsToString(value.(map[string]interface{}))
-							}
-							if client.ClientVersion() >= "1.45" {
-								if value, ok := rawVolumeOptions["subpath"]; ok {
-									mountInstance.VolumeOptions.Subpath = value.(string)
-								}
-							} else {
-								return diag.Errorf("Setting VolumeOptions.Subpath requires docker version 1.45 or higher")
-							}
-						}
-					}
-				}
-			} else if mountType == mount.TypeTmpfs {
-				if value, ok := rawMount["tmpfs_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.TmpfsOptions = &mount.TmpfsOptions{}
-						for _, rawTmpfsOptions := range value.([]interface{}) {
-							rawTmpfsOptions := rawTmpfsOptions.(map[string]interface{})
-							if value, ok := rawTmpfsOptions["size_bytes"]; ok {
-								mountInstance.TmpfsOptions.SizeBytes = (int64)(value.(int))
-							}
-							if value, ok := rawTmpfsOptions["mode"]; ok {
-								mountInstance.TmpfsOptions.Mode = os.FileMode(value.(int))
-							}
-						}
-					}
-				}
-			}
-
-			mounts = append(mounts, mountInstance)
 		}
 	}
 
@@ -649,22 +578,22 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 					infos, err := client.ContainerInspect(ctx, retContainer.ID)
 					if err != nil {
 						result <- fmt.Errorf("error inspecting container state: %s", err)
+						return
 					}
 
-					if infos.ContainerJSONBase == nil || infos.ContainerJSONBase.State == nil || infos.ContainerJSONBase.State.Health == nil { //nolint:staticcheck
+					if !containerHasHealthcheck(infos) {
 						result <- fmt.Errorf("you have supplied a 'wait' argument, but the container does not have a healthcheck defined. Please remove the 'wait' argument or add a 'healthcheck' attribute")
-						break
+						return
 					}
 
 					if infos.ContainerJSONBase.State.Health.Status == types.Healthy { //nolint:staticcheck
 						log.Printf("[DEBUG] container state is healthy")
 						result <- nil
-						break
+						return
 					}
 					log.Printf("[DEBUG] waiting for container healthy state")
 					time.Sleep(time.Second)
 				}
-				result <- nil
 			}
 
 			ctx, cancel := context.WithTimeout(ctx, time.Duration(d.Get("wait_timeout").(int))*time.Second)
@@ -1091,11 +1020,7 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	// Handle other attribute updates
-	attrs := []string{
-		"restart", "max_retry_count", "cpu_shares", "memory", "memory_reservation", "cpu_set", "memory_swap",
-		"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
-	}
-	for _, attr := range attrs {
+	for _, attr := range containerUpdatableAttributes {
 		if d.HasChange(attr) {
 
 			// TODO update ulimits
@@ -1145,6 +1070,10 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 			}
 			_, err = client.ContainerUpdate(ctx, d.Id(), updateConfig)
 			if err != nil {
+				// A version of Podman without the update endpoint answers with a plain 'Not Found'
+				if errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "no such container") && isPodman(ctx, meta) {
+					return diag.Errorf("Unable to update a container: Podman %s does not support updating a container in place. Replace the container to apply the change, e.g. with 'terraform apply -replace': %v", meta.(*ProviderConfig).PodmanVersion(ctx), err)
+				}
 				return diag.Errorf("Unable to update a container: %v", err)
 			}
 			break
@@ -1169,7 +1098,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 		log.Printf("[INFO] Stopping Container '%s' with timeout %v", d.Id(), timeout)
 		if err := client.ContainerStop(ctx, d.Id(), *&container.StopOptions{Timeout: &timeout}); err != nil { //nolint
-			if !containsIgnorableErrorMessage(err.Error(), "No such container") {
+			if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container") {
 				return diag.Errorf("Error stopping container %s: %s", d.Id(), err)
 			}
 		}
@@ -1182,7 +1111,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 	log.Printf("[INFO] Removing Container '%s'", d.Id())
 	if err := client.ContainerRemove(ctx, d.Id(), removeOpts); err != nil {
-		if !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
+		if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
 			return diag.Errorf("Error deleting container %s: %s", d.Id(), err)
 		}
 	}
@@ -1198,7 +1127,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 	case waitOk := <-waitOkC:
 		log.Printf("[INFO] Container exited with code [%v]: '%s'", waitOk.StatusCode, d.Id())
 	case err := <-errorC:
-		if !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
+		if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
 			return diag.Errorf("Error waiting for container removal '%s': %s", d.Id(), err)
 		}
 		log.Printf("[INFO] Waiting for Container '%s' error: '%s'", d.Id(), err.Error())

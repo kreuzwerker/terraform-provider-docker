@@ -59,6 +59,12 @@ func TestAccDockerContainer_private_image(t *testing.T) {
 func TestAccDockerContainer_basic(t *testing.T) {
 	resourceName := "docker_container.foo"
 	var c container.InspectResponse
+
+	updateConfig := loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUpdateConfig")
+	if testAccRunsOnRootlessPodman(t) {
+		// rootless Podman cannot pin a container to CPUs: the cpuset cgroup controller is not delegated to users
+		updateConfig = strings.ReplaceAll(updateConfig, `cpu_set         = "0-1"`, "")
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:          func() { testAccPreCheck(t) },
 		ProviderFactories: providerFactories,
@@ -70,10 +76,20 @@ func TestAccDockerContainer_basic(t *testing.T) {
 				),
 			},
 			{
-				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUpdateConfig"),
+				// Docker and Podman 5 update the container in place, older versions of Podman replace it
+				Config: updateConfig,
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning(resourceName, &c),
+					resource.TestCheckResourceAttr(resourceName, "restart", "on-failure"),
+					resource.TestCheckResourceAttr(resourceName, "max_retry_count", "5"),
+					resource.TestCheckResourceAttr(resourceName, "cpu_shares", "32"),
+					resource.TestCheckResourceAttr(resourceName, "memory", "512"),
+					resource.TestCheckResourceAttr(resourceName, "memory_swap", "2048"),
 				),
+			},
+			{
+				Config:   updateConfig,
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      "docker_container.foo",
