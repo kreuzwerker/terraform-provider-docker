@@ -816,6 +816,26 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 				}
 			}
 		}
+		// A network the container was disconnected from outside of Terraform is removed from the
+		// state, so the plan shows the missing network and the container is replaced. The check
+		// is limited to running containers: the engines do not report the endpoints of a
+		// stopped container reliably.
+		if currentNetworksAdvanced, ok := d.Get("networks_advanced").(*schema.Set); ok && currentNetworksAdvanced.Len() > 0 && container.State != nil && container.State.Running {
+			resolveNetwork := func(nameOrID string) (string, string, bool) {
+				inspectedNetwork, err := client.NetworkInspect(ctx, nameOrID, network.InspectOptions{})
+				if err != nil {
+					log.Printf("[DEBUG] failed to inspect the network '%s' of container '%s': %s", nameOrID, d.Id(), err)
+					return "", "", false
+				}
+				return inspectedNetwork.Name, inspectedNetwork.ID, true
+			}
+			if connected, disconnected := connectedNetworksAdvanced(currentNetworksAdvanced.List(), container.NetworkSettings.Networks, resolveNetwork); disconnected {
+				log.Printf("[WARN] Container %s is not connected to all of its configured networks anymore. Removing the missing networks from the state to trigger a replacement.", container.ID)
+				if err := d.Set("networks_advanced", connected); err != nil {
+					log.Printf("[WARN] failed to set networks_advanced: %s", err)
+				}
+			}
+		}
 		// if the container exited, NetworkSettings.Ports is nil
 		// if we do not need to start the container (must_run is false), we simply do not set the ports with the empty value
 		// That way we can mitigate the bug from https://github.com/kreuzwerker/terraform-provider-docker/issues/77
