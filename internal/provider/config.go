@@ -197,9 +197,13 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 		if err != nil {
 			return nil, fmt.Errorf("Error pinging Docker server, please make sure that %s is reachable and has a  '_ping' endpoint. Error: %s", config.Host, err)
 		}
-		_, err = dockerClient.ServerVersion(ctx)
+		version, err := dockerClient.ServerVersion(ctx)
 		if err != nil {
 			log.Printf("[WARN] Error connecting to Docker daemon. Is your endpoint a valid docker host? This warning will be changed to an error in the next major version. Error: %s", err)
+		} else {
+			engine := engineInfoFromVersion(version)
+			c.setEngine(engine)
+			log.Printf("[DEBUG] Detected container engine. Podman: %t, Podman version: '%s'", engine.IsPodman, engine.PodmanVersion)
 		}
 	}
 
@@ -220,6 +224,11 @@ type ProviderConfig struct {
 	Hosts         map[string]*schema.ResourceData
 	AuthConfigs   *AuthConfigs
 	clientCache   sync.Map
+
+	// engine is the detected container engine (Docker or Podman), nil until it is detected.
+	// Use Engine, IsPodman or PodmanVersion to access it.
+	engine      *EngineInfo
+	engineMutex sync.Mutex
 }
 
 // The registry address can be referenced in various places (registry auth, docker config file, image name)

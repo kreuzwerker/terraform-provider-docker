@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -46,13 +45,7 @@ func New(version string) func() *schema.Provider {
 					Type:     schema.TypeString,
 					Required: true,
 					DefaultFunc: func() (interface{}, error) {
-						if v := os.Getenv("DOCKER_HOST"); v != "" {
-							return v, nil
-						}
-						if runtime.GOOS == "windows" {
-							return "npipe:////./pipe/docker_engine", nil
-						}
-						return "unix:///var/run/docker.sock", nil
+						return defaultHost(), nil
 					},
 					Description: "The Docker daemon address. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows.",
 				},

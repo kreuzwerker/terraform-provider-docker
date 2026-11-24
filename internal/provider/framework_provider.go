@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"os/user"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -167,13 +166,7 @@ func (p *frameworkProvider) Configure(ctx context.Context, req provider.Configur
 	}
 
 	if host == "" {
-		if value := os.Getenv("DOCKER_HOST"); value != "" {
-			host = value
-		} else if runtime.GOOS == "windows" {
-			host = "npipe:////./pipe/docker_engine"
-		} else {
-			host = "unix:///var/run/docker.sock"
-		}
+		host = defaultHost()
 	}
 
 	sshOpts := make([]string, 0)
