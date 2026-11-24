@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-units"
@@ -71,6 +73,7 @@ func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client)
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
 //   - 'network_mode' is reported as 'bridge' for every network
+//   - 'mounts' are only reported as mount points and 'tmpfs' with the default options of Podman
 //
 // The configured value is only kept if what Podman reports does not contradict it. Everything
 // else is the truth of the engine, so a real drift is still detected. The given container is not modified.
@@ -132,6 +135,13 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 
 	if configuredDevices := d.Get("devices").(*schema.Set); configuredDevices.Len() > 0 {
 		hostConfig.Devices = podmanContainerDevices(deviceSetToDockerDevices(configuredDevices), hostConfig.Devices)
+	}
+
+	configuredMounts := expandContainerMounts(d.Get("mounts").(*schema.Set))
+	reportedTmpfs := hostConfig.Tmpfs
+	hostConfig.Tmpfs = podmanContainerTmpfs(mapTypeMapValsToString(d.Get("tmpfs").(map[string]interface{})), reportedTmpfs, configuredMounts)
+	if len(configuredMounts) > 0 && len(hostConfig.Mounts) == 0 {
+		hostConfig.Mounts = podmanContainerMounts(configuredMounts, c.Mounts, reportedTmpfs)
 	}
 
 	var networks map[string]*network.EndpointSettings
@@ -266,6 +276,142 @@ func podmanContainerDevices(configured, reported []container.DeviceMapping) []co
 	}
 
 	return devices
+}
+
+// mountOptions splits comma separated mount options.
+func mountOptions(options string) []string {
+	result := make([]string, 0)
+	for _, option := range strings.Split(options, ",") {
+		if option = strings.TrimSpace(option); option != "" {
+			result = append(result, option)
+		}
+	}
+
+	return result
+}
+
+// mountOptionsContain returns true if all the wanted mount options are part of the given ones.
+func mountOptionsContain(options string, wanted string) bool {
+	present := make(map[string]struct{})
+	for _, option := range mountOptions(options) {
+		present[option] = struct{}{}
+	}
+	for _, option := range mountOptions(wanted) {
+		if _, ok := present[option]; !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+// podmanContainerTmpfs returns the tmpfs mounts for the 'tmpfs' attribute. Podman adds its default
+// options to the configured ones ('rw,noexec,nosuid' is reported as 'rw,noexec,nosuid,rprivate,nodev,tmpcopyup'),
+// so the configured options are kept if they are all reported. It also lists the tmpfs mounts of the
+// 'mounts' attribute here, which are left out.
+func podmanContainerTmpfs(configured, reported map[string]string, configuredMounts []mount.Mount) map[string]string {
+	tmpfsMountTargets := make(map[string]struct{})
+	for _, configuredMount := range configuredMounts {
+		if configuredMount.Type == mount.TypeTmpfs {
+			tmpfsMountTargets[path.Clean(configuredMount.Target)] = struct{}{}
+		}
+	}
+
+	var tmpfs map[string]string
+	for target, options := range reported {
+		configuredOptions, isConfigured := configured[target]
+		if !isConfigured {
+			if _, ok := tmpfsMountTargets[path.Clean(target)]; ok {
+				continue
+			}
+		} else if mountOptionsContain(options, configuredOptions) {
+			options = configuredOptions
+		}
+
+		if tmpfs == nil {
+			tmpfs = make(map[string]string, len(reported))
+		}
+		tmpfs[target] = options
+	}
+
+	return tmpfs
+}
+
+// podmanContainerMounts returns the mounts for the 'mounts' attribute. Podman does not report how
+// a mount was requested ('HostConfig.Mounts'), only the resulting mount points, where the ones of the
+// 'mounts', 'volumes' and 'tmpfs' attributes and of the image cannot be told apart. So every configured
+// mount is compared with its mount point: it is kept if the mount point is as configured, replaced by
+// what is mounted there if it differs and left out if nothing is mounted at its target.
+func podmanContainerMounts(configured []mount.Mount, reported []container.MountPoint, reportedTmpfs map[string]string) []mount.Mount {
+	mountPoints := make(map[string]container.MountPoint, len(reported))
+	for _, mountPoint := range reported {
+		mountPoints[path.Clean(mountPoint.Destination)] = mountPoint
+	}
+	tmpfsTargets := make(map[string]struct{}, len(reportedTmpfs))
+	for target := range reportedTmpfs {
+		tmpfsTargets[path.Clean(target)] = struct{}{}
+	}
+
+	mounts := make([]mount.Mount, 0, len(configured))
+	for _, configuredMount := range configured {
+		target := path.Clean(configuredMount.Target)
+		mountPoint, isMounted := mountPoints[target]
+
+		if configuredMount.Type == mount.TypeTmpfs {
+			_, isTmpfs := tmpfsTargets[target]
+			if isTmpfs || (isMounted && mountPoint.Type == mount.TypeTmpfs) {
+				mounts = append(mounts, configuredMount)
+				continue
+			}
+		}
+		if !isMounted {
+			continue
+		}
+		if podmanMountPointMatches(configuredMount, mountPoint) {
+			mounts = append(mounts, configuredMount)
+			continue
+		}
+
+		reportedMount := mount.Mount{
+			Type:     mountPoint.Type,
+			Source:   mountPoint.Source,
+			Target:   mountPoint.Destination,
+			ReadOnly: !mountPoint.RW,
+		}
+		if mountPoint.Type == mount.TypeVolume {
+			reportedMount.Source = mountPoint.Name
+		}
+		if mountPoint.Type == mount.TypeBind && configuredMount.BindOptions != nil {
+			reportedMount.BindOptions = &mount.BindOptions{Propagation: mountPoint.Propagation}
+		}
+		mounts = append(mounts, reportedMount)
+	}
+
+	return mounts
+}
+
+// podmanMountPointMatches returns true if the mount point is the result of the given mount.
+func podmanMountPointMatches(configured mount.Mount, mountPoint container.MountPoint) bool {
+	if configured.Type != mountPoint.Type || configured.ReadOnly == mountPoint.RW {
+		return false
+	}
+
+	switch configured.Type {
+	case mount.TypeVolume:
+		// a volume mount without a source is an anonymous volume with a generated name
+		if configured.Source != "" && configured.Source != mountPoint.Name {
+			return false
+		}
+	case mount.TypeBind:
+		if path.Clean(configured.Source) != path.Clean(mountPoint.Source) {
+			return false
+		}
+		if configured.BindOptions != nil && configured.BindOptions.Propagation != "" && configured.BindOptions.Propagation != mountPoint.Propagation {
+			return false
+		}
+	}
+
+	return true
 }
 
 // podmanContainerNetworkMode returns the network mode for the state. Podman reports 'bridge' for

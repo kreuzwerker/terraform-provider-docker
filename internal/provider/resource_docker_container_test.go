@@ -242,7 +242,12 @@ func TestAccDockerContainer_volume(t *testing.T) {
 				return fmt.Errorf("Bad destination on mount: expected /tmp/volume, got %q", v.Destination)
 			}
 
-			if v.Mode != "rw" {
+			// Podman does not report the mode of a mount
+			if testAccIsPodman(t) {
+				if !v.RW {
+					return fmt.Errorf("Bad mode on mount: expected a writable mount")
+				}
+			} else if v.Mode != "rw" {
 				return fmt.Errorf("Bad mode on mount: expected rw, got %q", v.Mode)
 			}
 
@@ -263,6 +268,10 @@ func TestAccDockerContainer_volume(t *testing.T) {
 					testCheck,
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerVolumeConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -271,8 +280,16 @@ func TestAccDockerContainer_mounts(t *testing.T) {
 	var c container.InspectResponse
 
 	testCheck := func(*terraform.State) error {
-		if len(c.Mounts) != 2 {
-			return fmt.Errorf("Incorrect number of mounts: expected 2, got %d", len(c.Mounts))
+		expectedMounts := 2
+		if testAccIsPodman(t) {
+			// Podman does not list tmpfs mounts as mounts, only in the host config
+			expectedMounts = 1
+			if _, ok := c.HostConfig.Tmpfs["/mount/tmpfs"]; !ok {
+				return fmt.Errorf("tmpfs mount /mount/tmpfs not found: %v", c.HostConfig.Tmpfs)
+			}
+		}
+		if len(c.Mounts) != expectedMounts {
+			return fmt.Errorf("Incorrect number of mounts: expected %d, got %d", expectedMounts, len(c.Mounts))
 		}
 
 		for _, v := range c.Mounts {
@@ -293,7 +310,13 @@ func TestAccDockerContainer_mounts(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo_mounts", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo_mounts", "mounts.#", "2"),
+					resource.TestCheckNoResourceAttr("docker_container.foo_mounts", "tmpfs.%"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerMountsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -325,7 +348,12 @@ func TestAccDockerContainer_tmpfs(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "tmpfs./mount/tmpfs", "rw,noexec,nosuid"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerTmpfsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -2040,6 +2068,78 @@ func TestAccDockerContainer_noDriftNetwork(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("docker_container.mode", "network_mode", "tftest-nodrift-1"),
 					resource.TestCheckResourceAttr("docker_container.ports", "ports.#", "3"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftMounts checks that the mounts, volumes and tmpfs mounts of
+// a container do not cause a diff, although the engines report them in different ways.
+func TestAccDockerContainer_noDriftMounts(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+	config := loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftMountsConfig")
+
+	testCheck := func(*terraform.State) error {
+		destinations := map[string]container.MountPoint{}
+		for _, mountPoint := range c.Mounts {
+			destinations[mountPoint.Destination] = mountPoint
+		}
+
+		for _, destination := range []string{"/mnt/volume", "/mnt/bind", "/vol/named", "/vol/host", "/vol/anonymous"} {
+			if _, ok := destinations[destination]; !ok {
+				return fmt.Errorf("Mount %s not found: %v", destination, c.Mounts)
+			}
+		}
+		if destinations["/mnt/volume"].RW || destinations["/mnt/volume"].Name != "tftest-nodrift-volume-1" {
+			return fmt.Errorf("Bad mount /mnt/volume: %v", destinations["/mnt/volume"])
+		}
+		if !destinations["/vol/named"].RW || destinations["/vol/named"].Name != "tftest-nodrift-volume-2" {
+			return fmt.Errorf("Bad mount /vol/named: %v", destinations["/vol/named"])
+		}
+		if destinations["/vol/host"].RW || destinations["/vol/host"].Source != "/tmp" {
+			return fmt.Errorf("Bad mount /vol/host: %v", destinations["/vol/host"])
+		}
+		for _, target := range []string{"/tmpfs/options", "/tmpfs/defaults"} {
+			if _, ok := c.HostConfig.Tmpfs[target]; !ok {
+				return fmt.Errorf("tmpfs mount %s not found: %v", target, c.HostConfig.Tmpfs)
+			}
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "volumes.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs.%", "2"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs./tmpfs/options", "rw,noexec,nosuid"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs./tmpfs/defaults", ""),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs.%", "2"),
 				),
 			},
 			{
