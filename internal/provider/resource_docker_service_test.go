@@ -470,7 +470,7 @@ var serviceIDRegex = regexp.MustCompile(`[A-Za-z0-9_\+\.-]+`)
 func TestAccDockerService_minimalSpec(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -498,7 +498,7 @@ func TestAccDockerService_updateLabels(t *testing.T) {
 	var serviceID string
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -799,7 +799,7 @@ func TestAccDockerService_fullSpec(t *testing.T) {
 
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -907,7 +907,7 @@ func TestAccDockerService_fullSpec(t *testing.T) {
 func TestAccDockerService_partialReplicationConfig(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -952,7 +952,7 @@ func TestAccDockerService_partialReplicationConfig(t *testing.T) {
 func TestAccDockerService_globalReplicationMode(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1017,7 +1017,7 @@ func TestAccDockerService_privateImageConverge(t *testing.T) {
 	ctx := context.Background()
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1037,7 +1037,7 @@ func TestAccDockerService_privateImageConverge(t *testing.T) {
 
 func TestAccDockerService_nonExistingPrivateImageConverge(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1053,7 +1053,7 @@ func TestAccDockerService_nonExistingPrivateImageConverge(t *testing.T) {
 
 func TestAccDockerService_nonExistingPublicImageConverge(t *testing.T) {
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1070,7 +1070,7 @@ func TestAccDockerService_nonExistingPublicImageConverge(t *testing.T) {
 func TestAccDockerService_convergeAndStopGracefully(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1097,7 +1097,7 @@ func TestAccDockerService_updateFailsAndRollbackConverge(t *testing.T) {
 	ctx := context.Background()
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -1255,6 +1255,7 @@ func TestAccDockerService_updateMultiplePropertiesConverge(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testAccPreCheck(t)
+			skipIfPodman(t, podmanNoSwarmReason)
 			// Note mavogel: we download all images upfront and use a data_source then
 			// because the test is only flaky in CI. See
 			// https://github.com/kreuzwerker/terraform-provider-docker/runs/2732063570
@@ -1530,7 +1531,7 @@ const updateMultiplePropertiesConfigConverge = `
 func TestAccDockerService_mounts_issue222(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{

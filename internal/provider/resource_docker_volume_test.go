@@ -204,7 +204,7 @@ func TestAccDockerVolume_cluster(t *testing.T) {
 	var v volume.Volume
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoClusterVolumesReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{

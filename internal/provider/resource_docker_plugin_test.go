@@ -235,7 +235,7 @@ func Test_getDockerPluginGrantPermissions(t *testing.T) {
 func TestAccDockerPlugin_basic(t *testing.T) {
 	const resourceName = "docker_plugin.test"
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoPluginsReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -306,7 +306,7 @@ func TestAccDockerPlugin_full(t *testing.T) {
 	}
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoPluginsReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -341,7 +341,7 @@ func TestAccDockerPlugin_full(t *testing.T) {
 func TestAccDockerPlugin_grantAllPermissions(t *testing.T) {
 	const resourceName = "docker_plugin.test"
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoPluginsReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -365,7 +365,7 @@ func TestAccDockerPlugin_grantAllPermissions(t *testing.T) {
 func TestAccDockerPlugin_grantPermissions(t *testing.T) {
 	const resourceName = "docker_plugin.test"
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoPluginsReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{

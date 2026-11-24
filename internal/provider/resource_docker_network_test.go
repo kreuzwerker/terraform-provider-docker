@@ -230,6 +230,7 @@ func TestAccDockerNetwork_ingress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testAccPreCheck(t)
+			skipIfPodman(t, podmanNoSwarmReason)
 			// as we join the swarm an ingress network is created by default
 			// As only one can exist, we remove it for the test
 			removeSwarmIngressNetwork(ctx, t)

@@ -1,6 +1,66 @@
 #!/bin/bash
 set -e
 
+# resolves the container CLI ('docker' or 'podman') and the container engine
+. "$(pwd)/scripts/testacc_engine.sh"
+
+# Logs in to a private registry of the tests
+function registry_login() {
+  if [ "${ENGINE_IS_PODMAN}" != "true" ]; then
+    container_cli login -u testuser -p testpwd "$1"
+    return
+  fi
+  # 'docker login' is verified by Podman without the insecure registries configuration,
+  # so the Podman CLI stores the credentials where 'docker login' would store them
+  local podman_cli="podman"
+  if is_podman_cli "${CONTAINER_CLI}"; then
+    podman_cli="${CONTAINER_CLI}"
+  fi
+  mkdir -p "$(dirname "${REGISTRY_AUTH_FILE}")"
+  "${podman_cli}" login --tls-verify=false --authfile "${REGISTRY_AUTH_FILE}" -u testuser -p testpwd "$1"
+}
+
+# Builds an image of the test service: build_image <main file path>
+function build_image() {
+  if [ "${ENGINE_IS_PODMAN}" = "true" ] && ! is_podman_cli "${CONTAINER_CLI}"; then
+    # the builder of buildx for Podman is a container, which has to load the image into the engine
+    container_cli buildx build --load -t tftest-service --build-arg MAIN_FILE_PATH="$1" "$(pwd)"/scripts/testing -f "$(pwd)"/scripts/testing/Dockerfile
+  else
+    container_cli build -t tftest-service --build-arg MAIN_FILE_PATH="$1" "$(pwd)"/scripts/testing -f "$(pwd)"/scripts/testing/Dockerfile
+  fi
+}
+
+# Pushes an image to a registry of the tests
+function push_image() {
+  if is_podman_cli "${CONTAINER_CLI}"; then
+    container_cli push --tls-verify=false --authfile "${REGISTRY_AUTH_FILE}" "$1"
+  else
+    container_cli push "$1"
+  fi
+}
+
+if [ "${ENGINE_IS_PODMAN}" = "true" ]; then
+  REGISTRY_AUTH_FILE="${DOCKER_CONFIG:-${HOME}/.docker}/config.json"
+  REGISTRIES_CONF="$(podman_registries_conf)"
+  mkdir -p "$(dirname "${REGISTRIES_CONF}")"
+  cat > "${REGISTRIES_CONF}" <<EOF
+# Created by scripts/testacc_setup.sh of terraform-provider-docker, removed by scripts/testacc_cleanup.sh
+[[registry]]
+location = "127.0.0.1:15000"
+insecure = true
+
+[[registry]]
+location = "127.0.0.1:15001"
+insecure = true
+
+[[registry]]
+location = "127.0.0.1:15002"
+insecure = true
+EOF
+  echo "### marked the test registries as insecure in ${REGISTRIES_CONF} ###"
+  echo "### restart the Podman API service if it was started before and does not stop when it is idle ###"
+fi
+
 function b64() {
   case "$(uname -o)" in
     GNU/Linux*) base64 -w 0 "$1";;
@@ -26,8 +86,8 @@ openssl req \
 mkdir -p "$(pwd)"/scripts/testing/auth
 # Start registry
 # pinned to 2.7.0 due to https://github.com/docker/docker.github.io/issues/11060
-docker run --rm --entrypoint htpasswd registry:2.7.0 -Bbn testuser testpwd > "$(pwd)"/scripts/testing/auth/htpasswd
-docker run -d -p 15000:5000 --rm --name private_registry \
+container_cli run --rm --entrypoint htpasswd docker.io/library/registry:2.7.0 -Bbn testuser testpwd > "$(pwd)"/scripts/testing/auth/htpasswd
+container_cli run -d -p 15000:5000 --rm --name private_registry \
   -v "$(pwd)"/scripts/testing/auth:/auth \
   -e "REGISTRY_AUTH=htpasswd" \
   -e "REGISTRY_AUTH_HTPASSWD_REALM=Registry Realm" \
@@ -36,44 +96,44 @@ docker run -d -p 15000:5000 --rm --name private_registry \
   -e "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/registry_auth.crt" \
   -e "REGISTRY_HTTP_TLS_KEY=/certs/registry_auth.key" \
   -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
-  registry:2.7.0
+  docker.io/library/registry:2.7.0
 
-docker run -d -p 15001:5000 --rm --name http_private_registry \
+container_cli run -d -p 15001:5000 --rm --name http_private_registry \
   -v "$(pwd)"/scripts/testing/auth:/auth \
   -e "REGISTRY_AUTH=htpasswd" \
   -e "REGISTRY_AUTH_HTPASSWD_REALM=Registry Realm" \
   -e "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd" \
   -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
-  registry:2.7.0
+  docker.io/library/registry:2.7.0
 
-docker run -d -p 15002:5000 --rm --name no_auth_registry \
+container_cli run -d -p 15002:5000 --rm --name no_auth_registry \
    -v "$(pwd)"/scripts/testing/certs:/certs \
   -e "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/registry_auth.crt" \
   -e "REGISTRY_HTTP_TLS_KEY=/certs/registry_auth.key" \
-  registry:2.7.0
+  docker.io/library/registry:2.7.0
 
 # wait a bit for travis...
 sleep 5
 # Login to private registry
-docker login -u testuser -p testpwd 127.0.0.1:15000
-docker login -u testuser -p testpwd 127.0.0.1:15001
+registry_login 127.0.0.1:15000
+registry_login 127.0.0.1:15001
 # Build private images
 for i in $(seq 1 3); do 
-  docker build -t tftest-service --build-arg MAIN_FILE_PATH=v${i}/main.go "$(pwd)"/scripts/testing -f "$(pwd)"/scripts/testing/Dockerfile
-  docker tag tftest-service 127.0.0.1:15000/tftest-service:v${i}
-  docker push 127.0.0.1:15000/tftest-service:v${i}
-  docker tag tftest-service 127.0.0.1:15000/tftest-service
-  docker push 127.0.0.1:15000/tftest-service
+  build_image v${i}/main.go
+  container_cli tag tftest-service 127.0.0.1:15000/tftest-service:v${i}
+  push_image 127.0.0.1:15000/tftest-service:v${i}
+  container_cli tag tftest-service 127.0.0.1:15000/tftest-service
+  push_image 127.0.0.1:15000/tftest-service
 
-  docker tag tftest-service 127.0.0.1:15001/tftest-service:v${i}
-  docker push 127.0.0.1:15001/tftest-service:v${i}
-  docker tag tftest-service 127.0.0.1:15001/tftest-service
-  docker push 127.0.0.1:15001/tftest-service
+  container_cli tag tftest-service 127.0.0.1:15001/tftest-service:v${i}
+  push_image 127.0.0.1:15001/tftest-service:v${i}
+  container_cli tag tftest-service 127.0.0.1:15001/tftest-service
+  push_image 127.0.0.1:15001/tftest-service
 
-  docker tag tftest-service 127.0.0.1:15002/tftest-service:v${i}
-  docker push 127.0.0.1:15002/tftest-service:v${i}
-  docker tag tftest-service 127.0.0.1:15002/tftest-service
-  docker push 127.0.0.1:15002/tftest-service
+  container_cli tag tftest-service 127.0.0.1:15002/tftest-service:v${i}
+  push_image 127.0.0.1:15002/tftest-service:v${i}
+  container_cli tag tftest-service 127.0.0.1:15002/tftest-service
+  push_image 127.0.0.1:15002/tftest-service
 done
 # Remove images from host machine before starting the tests
-for i in $(docker images -aq 127.0.0.1:15000/tftest-service); do docker rmi -f "$i"; done
+for i in $(container_cli images -aq 127.0.0.1:15000/tftest-service | sort -u); do container_cli rmi -f "$i"; done

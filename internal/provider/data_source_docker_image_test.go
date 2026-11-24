@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -159,7 +158,7 @@ func TestAccDockerImageDataSource_withNonExistentImage(t *testing.T) {
 
 // Helpers
 func pullImageForTest(t *testing.T, imageName string) {
-	cmd := exec.Command("docker", "pull", imageName)
+	cmd := testAccContainerCLI(t, "pull", imageName)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("Failed to pull image '%s': %s", imageName, err)
 	}
