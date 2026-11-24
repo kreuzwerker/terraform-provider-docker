@@ -59,12 +59,23 @@ func TestAccDockerNetworkDataSource_containers(t *testing.T) {
 					resource.TestCheckResourceAttr("data.docker_network.test", "containers.0.name", "tf-test-docker-network-data-source"),
 					resource.TestCheckResourceAttr("data.docker_network.test", "containers.0.ipv4_address", "10.0.10.123/24"),
 					resource.TestCheckResourceAttrSet("data.docker_network.test", "containers.0.container_id"),
-					resource.TestCheckResourceAttrSet("data.docker_network.test", "containers.0.endpoint_id"),
+					testAccDockerNetworkDataSourceEndpointID(t),
 					resource.TestCheckResourceAttrSet("data.docker_network.test", "containers.0.mac_address"),
 				),
 			},
 		},
 	})
+}
+
+// testAccDockerNetworkDataSourceEndpointID checks the endpoint of the attached container.
+// Podman has no endpoints and always reports an empty endpoint id.
+func testAccDockerNetworkDataSourceEndpointID(t *testing.T) resource.TestCheckFunc {
+	return func(state *terraform.State) error {
+		if testAccIsPodman(t) {
+			return resource.TestCheckResourceAttr("data.docker_network.test", "containers.0.endpoint_id", "")(state)
+		}
+		return resource.TestCheckResourceAttrSet("data.docker_network.test", "containers.0.endpoint_id")(state)
+	}
 }
 
 func TestFlattenContainers(t *testing.T) {
