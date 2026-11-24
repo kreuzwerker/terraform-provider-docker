@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/go-units"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
@@ -223,6 +224,68 @@ func TestPodmanContainerForState_network(t *testing.T) {
 	}
 }
 
+func TestPodmanContainerForState_mounts(t *testing.T) {
+	d := testContainerResourceData(t, map[string]interface{}{
+		"tmpfs": map[string]interface{}{"/t1": "rw,noexec,nosuid"},
+		"mounts": []interface{}{
+			map[string]interface{}{"type": "volume", "source": "tftest-vol", "target": "/mvol", "read_only": true},
+			map[string]interface{}{"type": "tmpfs", "target": "/mtmp"},
+			map[string]interface{}{"type": "bind", "source": "/tmp", "target": "/gone"},
+		},
+	})
+
+	reported := podmanDefaultContainer()
+	reported.HostConfig.Tmpfs = map[string]string{ //nolint:staticcheck
+		"/t1":   "rw,noexec,nosuid,rprivate,nodev,tmpcopyup",
+		"/mtmp": "rw,rprivate,nosuid,nodev,tmpcopyup",
+	}
+	reported.Mounts = []container.MountPoint{
+		{Type: mount.TypeVolume, Name: "tftest-vol", Source: "/var/lib/containers/storage/volumes/tftest-vol/_data", Destination: "/mvol", Driver: "local", RW: false, Propagation: "rprivate"},
+		{Type: mount.TypeVolume, Name: "volume-of-the-volumes-attribute", Destination: "/data", Driver: "local", RW: true},
+	}
+
+	got := podmanContainerForState(d, reported, podmanContainerLookups{})
+	hostConfig := got.HostConfig //nolint:staticcheck
+
+	if !reflect.DeepEqual(hostConfig.Tmpfs, map[string]string{"/t1": "rw,noexec,nosuid"}) {
+		t.Errorf("unexpected tmpfs: %#v", hostConfig.Tmpfs)
+	}
+	if len(hostConfig.Mounts) != 2 {
+		t.Fatalf("expected 2 mounts, got %#v", hostConfig.Mounts)
+	}
+	for _, m := range hostConfig.Mounts {
+		switch m.Type {
+		case mount.TypeVolume:
+			if m.Source != "tftest-vol" || m.Target != "/mvol" || !m.ReadOnly {
+				t.Errorf("unexpected volume mount: %#v", m)
+			}
+		case mount.TypeTmpfs:
+			if m.Target != "/mtmp" {
+				t.Errorf("unexpected tmpfs mount: %#v", m)
+			}
+		default:
+			t.Errorf("unexpected mount: %#v", m)
+		}
+	}
+	if len(reported.HostConfig.Tmpfs) != 2 || len(reported.HostConfig.Mounts) != 0 { //nolint:staticcheck
+		t.Errorf("the reported container was modified")
+	}
+
+	// the volume is mounted writable and the tmpfs mount has other options
+	reported.Mounts[0].RW = true
+	reported.HostConfig.Tmpfs["/t1"] = "rw,rprivate,tmpcopyup" //nolint:staticcheck
+	got = podmanContainerForState(d, reported, podmanContainerLookups{})
+	hostConfig = got.HostConfig //nolint:staticcheck
+	if !reflect.DeepEqual(hostConfig.Tmpfs, map[string]string{"/t1": "rw,rprivate,tmpcopyup"}) {
+		t.Errorf("unexpected tmpfs: %#v", hostConfig.Tmpfs)
+	}
+	for _, m := range hostConfig.Mounts {
+		if m.Type == mount.TypeVolume && m.ReadOnly {
+			t.Errorf("expected the volume mount to be reported as writable: %#v", m)
+		}
+	}
+}
+
 func TestPodmanContainerForState_import(t *testing.T) {
 	// nothing is configured when a container is imported
 	d := schema.TestResourceDataRaw(t, resourceDockerContainer().Schema, map[string]interface{}{})
@@ -350,6 +413,94 @@ func TestPodmanContainerDevices(t *testing.T) {
 	// rootless Podman does not report the devices
 	if got := podmanContainerDevices(configured, []container.DeviceMapping{}); !reflect.DeepEqual(got, configured) {
 		t.Fatalf("expected the configured devices, got %#v", got)
+	}
+}
+
+func TestPodmanContainerTmpfs(t *testing.T) {
+	tmpfsMount := []mount.Mount{{Type: mount.TypeTmpfs, Target: "/mtmp"}}
+
+	tests := []struct {
+		name       string
+		configured map[string]string
+		reported   map[string]string
+		mounts     []mount.Mount
+		want       map[string]string
+	}{
+		{name: "nothing", want: nil},
+		{name: "default options are added", configured: map[string]string{"/t1": "rw,noexec,nosuid"}, reported: map[string]string{"/t1": "rw,noexec,nosuid,rprivate,nodev,tmpcopyup"}, want: map[string]string{"/t1": "rw,noexec,nosuid"}},
+		{name: "no options configured", configured: map[string]string{"/t1": ""}, reported: map[string]string{"/t1": "rw,rprivate,nosuid,nodev,tmpcopyup"}, want: map[string]string{"/t1": ""}},
+		{name: "an option is missing", configured: map[string]string{"/t1": "rw,noexec,size=1m"}, reported: map[string]string{"/t1": "rw,noexec,rprivate"}, want: map[string]string{"/t1": "rw,noexec,rprivate"}},
+		{name: "tmpfs of the mounts attribute", configured: map[string]string{"/t1": "rw"}, reported: map[string]string{"/t1": "rw,rprivate", "/mtmp": "rw,rprivate"}, mounts: tmpfsMount, want: map[string]string{"/t1": "rw"}},
+		{name: "only tmpfs of the mounts attribute", reported: map[string]string{"/mtmp": "rw,rprivate"}, mounts: tmpfsMount, want: nil},
+		{name: "not configured", reported: map[string]string{"/other": "rw,rprivate"}, want: map[string]string{"/other": "rw,rprivate"}},
+		{name: "removed", configured: map[string]string{"/t1": "rw"}, reported: nil, want: nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := podmanContainerTmpfs(test.configured, test.reported, test.mounts)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("expected %#v, got %#v", test.want, got)
+			}
+		})
+	}
+}
+
+func TestPodmanContainerMounts(t *testing.T) {
+	volumeMount := mount.Mount{Type: mount.TypeVolume, Source: "vol", Target: "/vol", ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}
+	bindMount := mount.Mount{Type: mount.TypeBind, Source: "/tmp/", Target: "/bind", BindOptions: &mount.BindOptions{Propagation: mount.PropagationRSlave}}
+	anonymousMount := mount.Mount{Type: mount.TypeVolume, Target: "/anon"}
+	tmpfsMount := mount.Mount{Type: mount.TypeTmpfs, Target: "/mtmp", TmpfsOptions: &mount.TmpfsOptions{SizeBytes: 1048576, Mode: 0o777}}
+
+	volumePoint := container.MountPoint{Type: mount.TypeVolume, Name: "vol", Source: "/var/lib/containers/storage/volumes/vol/_data", Destination: "/vol", Driver: "local", RW: false, Propagation: mount.PropagationRPrivate}
+	bindPoint := container.MountPoint{Type: mount.TypeBind, Source: "/tmp", Destination: "/bind", RW: true, Propagation: mount.PropagationRSlave}
+	anonymousPoint := container.MountPoint{Type: mount.TypeVolume, Name: "e1da1a58059638dda47ba53e81a53d9bb6fffbb1dd45891ec6b74cd8c0af5057", Destination: "/anon", RW: true}
+	unrelatedPoint := container.MountPoint{Type: mount.TypeVolume, Name: "from-volumes-attribute", Destination: "/data", RW: true}
+
+	readWriteVolumePoint := volumePoint
+	readWriteVolumePoint.RW = true
+	otherBindPoint := bindPoint
+	otherBindPoint.Propagation = mount.PropagationRPrivate
+
+	tests := []struct {
+		name       string
+		configured []mount.Mount
+		reported   []container.MountPoint
+		tmpfs      map[string]string
+		want       []mount.Mount
+	}{
+		{name: "nothing configured", reported: []container.MountPoint{unrelatedPoint}, want: []mount.Mount{}},
+		{
+			name:       "as configured",
+			configured: []mount.Mount{volumeMount, bindMount, anonymousMount, tmpfsMount},
+			reported:   []container.MountPoint{unrelatedPoint, anonymousPoint, bindPoint, volumePoint},
+			tmpfs:      map[string]string{"/mtmp": "size=1048576,mode=777,rw,rprivate,nosuid,nodev,tmpcopyup"},
+			want:       []mount.Mount{volumeMount, bindMount, anonymousMount, tmpfsMount},
+		},
+		{
+			name:       "not mounted",
+			configured: []mount.Mount{volumeMount, tmpfsMount},
+			reported:   []container.MountPoint{unrelatedPoint},
+			want:       []mount.Mount{},
+		},
+		{
+			name:       "mounted differently",
+			configured: []mount.Mount{volumeMount, bindMount},
+			reported:   []container.MountPoint{readWriteVolumePoint, otherBindPoint},
+			want: []mount.Mount{
+				{Type: mount.TypeVolume, Source: "vol", Target: "/vol", ReadOnly: false},
+				{Type: mount.TypeBind, Source: "/tmp", Target: "/bind", ReadOnly: false, BindOptions: &mount.BindOptions{Propagation: mount.PropagationRPrivate}},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := podmanContainerMounts(test.configured, test.reported, test.tmpfs)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("expected %#v, got %#v", test.want, got)
+			}
+		})
 	}
 }
 
