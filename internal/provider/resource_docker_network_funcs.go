@@ -79,7 +79,13 @@ func resourceDockerNetworkCreate(ctx context.Context, d *schema.ResourceData, me
 	}
 
 	d.SetId(retNetwork.ID)
-	return resourceDockerNetworkRead(ctx, d, meta)
+
+	var diags diag.Diagnostics
+	if isPodman(ctx, meta) {
+		diags = append(diags, podmanNetworkCreateWarnings(d, retNetwork.Warning)...)
+	}
+
+	return append(diags, resourceDockerNetworkRead(ctx, d, meta)...)
 }
 
 func resourceDockerNetworkRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
@@ -176,28 +182,57 @@ func resourceDockerNetworkReadRefreshFunc(ctx context.Context,
 		jsonObj, _ := json.MarshalIndent(retNetwork, "", "\t")
 		log.Printf("[DEBUG] Docker network inspect: %s", jsonObj)
 
+		enableIPv6 := retNetwork.EnableIPv6
+		attachable := retNetwork.Attachable
+		ingress := retNetwork.Ingress
+		ipamDriver := retNetwork.IPAM.Driver
+		ipamOptions := retNetwork.IPAM.Options
+		ipamConfigs := retNetwork.IPAM.Config
+		options := retNetwork.Options
+		if isPodman(ctx, meta) {
+			// Podman accepts but does not report the following settings, so they keep their configured value.
+			// Otherwise, they would force the replacement of the network with every plan.
+			configuredIpamConfigs := ipamConfigSetToIpamConfigs(d.Get("ipam_config").(*schema.Set))
+			attachable = d.Get("attachable").(bool)
+			ingress = d.Get("ingress").(bool)
+			if v, ok := d.GetOk("ipam_driver"); ok {
+				ipamDriver = v.(string)
+			}
+			// Podman only reports its own IPAM driver here, e.g. 'driver: host-local'
+			ipamOptions = nil
+			if v, ok := d.GetOk("ipam_options"); ok {
+				ipamOptions = mapTypeMapValsToString(v.(map[string]interface{}))
+			}
+			// Podman enables IPv6 on its own as soon as the network has an IPv6 subnet
+			if enableIPv6 && !d.Get("ipv6").(bool) && hasIPv6Subnet(configuredIpamConfigs) {
+				enableIPv6 = false
+			}
+			ipamConfigs = podmanIPAMConfigs(configuredIpamConfigs, ipamConfigs)
+			options = podmanNetworkOptions(d.Get("options").(map[string]interface{}), options)
+		}
+
 		d.Set("name", retNetwork.Name)
 		d.Set("labels", mapToLabelSet(retNetwork.Labels))
 		d.Set("driver", retNetwork.Driver)
 		d.Set("internal", retNetwork.Internal)
-		d.Set("attachable", retNetwork.Attachable)
-		d.Set("ingress", retNetwork.Ingress)
-		d.Set("ipv6", retNetwork.EnableIPv6)
-		d.Set("ipam_driver", retNetwork.IPAM.Driver)
-		d.Set("ipam_options", retNetwork.IPAM.Options)
+		d.Set("attachable", attachable)
+		d.Set("ingress", ingress)
+		d.Set("ipv6", enableIPv6)
+		d.Set("ipam_driver", ipamDriver)
+		d.Set("ipam_options", ipamOptions)
 		d.Set("scope", retNetwork.Scope)
 		if retNetwork.Scope == "overlay" {
 			if len(retNetwork.Options) != 0 {
-				d.Set("options", retNetwork.Options)
+				d.Set("options", options)
 			} else {
 				log.Printf("[DEBUG] options: %v not exposed", retNetwork.Options)
 				return networkID, "pending", nil
 			}
 		} else {
-			d.Set("options", retNetwork.Options)
+			d.Set("options", options)
 		}
 
-		if err = d.Set("ipam_config", flattenIpamConfigSpec(retNetwork.IPAM.Config)); err != nil {
+		if err = d.Set("ipam_config", flattenIpamConfigSpec(ipamConfigs)); err != nil {
 			log.Printf("[WARN] failed to set ipam config from API: %s", err)
 		}
 
@@ -218,7 +253,8 @@ func resourceDockerNetworkRemoveRefreshFunc(ctx context.Context,
 		}
 
 		if err := client.NetworkRemove(ctx, networkID); err != nil {
-			if containsIgnorableErrorMessage(err.Error(), "has active endpoints") {
+			// Docker: 'has active endpoints', Podman: 'network is being used'
+			if containsIgnorableErrorMessage(err.Error(), "has active endpoints", "network is being used") {
 				return networkID, "pending", nil
 			}
 			return networkID, "other", err

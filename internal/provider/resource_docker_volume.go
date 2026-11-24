@@ -308,7 +308,11 @@ func resourceDockerVolumeRead(ctx context.Context, d *schema.ResourceData, meta 
 	d.Set("name", volume.Name)
 	d.Set("labels", mapToLabelSet(volume.Labels))
 	d.Set("driver", volume.Driver)
-	d.Set("driver_opts", volume.Options)
+	driverOpts := volume.Options
+	if isPodman(ctx, meta) {
+		driverOpts = podmanVolumeDriverOpts(driverOpts)
+	}
+	d.Set("driver_opts", driverOpts)
 	d.Set("mountpoint", volume.Mountpoint)
 
 	// check if volume.ClusterVolume is set
@@ -432,7 +436,8 @@ func resourceDockerVolumeRemoveRefreshFunc(
 		forceDelete := true
 
 		if err := client.VolumeRemove(context.Background(), volumeID, forceDelete); err != nil {
-			if containsIgnorableErrorMessage(err.Error(), "volume is in use") {
+			// Docker: 'volume is in use', Podman: 'volume is being used'
+			if containsIgnorableErrorMessage(err.Error(), "volume is in use", "volume is being used") {
 				log.Printf("[INFO] Volume with id `%v` is still in use", volumeID)
 				return volumeID, "in_use", nil
 			}
@@ -442,4 +447,36 @@ func resourceDockerVolumeRemoveRefreshFunc(
 		log.Printf("[INFO] Removing volume with id `%v` got removed", volumeID)
 		return volumeID, "removed", nil
 	}
+}
+
+// podmanVolumeDriverOpts removes the options Podman derives from the mount options in 'o' and
+// reports in addition to the configured ones, e.g. 'SIZE' for 'o = "size=10m"'.
+// As 'driver_opts' forces a new resource, they would replace the volume with every plan.
+func podmanVolumeDriverOpts(reported map[string]string) map[string]string {
+	mountOptions, ok := reported["o"]
+	if !ok {
+		return reported
+	}
+
+	driverOpts := make(map[string]string, len(reported))
+	for key, value := range reported {
+		driverOpts[key] = value
+	}
+
+	for _, mountOption := range strings.Split(mountOptions, ",") {
+		name, value, hasValue := strings.Cut(mountOption, "=")
+		derivedKey := strings.ToUpper(name)
+		switch strings.ToLower(name) {
+		case "size", "inodes", "uid", "gid":
+			if hasValue && driverOpts[derivedKey] == value {
+				delete(driverOpts, derivedKey)
+			}
+		case "noquota":
+			if driverOpts[derivedKey] == "true" {
+				delete(driverOpts, derivedKey)
+			}
+		}
+	}
+
+	return driverOpts
 }

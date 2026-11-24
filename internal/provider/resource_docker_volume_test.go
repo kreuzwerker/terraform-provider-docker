@@ -30,6 +30,14 @@ func TestAccDockerVolume_basic(t *testing.T) {
 				),
 			},
 			{
+				Config: `
+				resource "docker_volume" "foo" {
+					name = "testAccDockerVolume_basic"
+				}
+				`,
+				PlanOnly: true,
+			},
+			{
 				ResourceName:      "docker_volume.foo",
 				ImportState:       true,
 				ImportStateVerify: true,
@@ -79,6 +87,10 @@ func TestAccDockerVolume_full(t *testing.T) {
 				),
 			},
 			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_volume", "testAccDockerVolumeFull"),
+				PlanOnly: true,
+			},
+			{
 				ResourceName:      "docker_volume.foo",
 				ImportState:       true,
 				ImportStateVerify: true,
@@ -120,6 +132,42 @@ func TestAccDockerVolume_labels(t *testing.T) {
 			},
 			{
 				ResourceName:      "docker_volume.foo",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// Podman derives additional options from the mount options in 'o', e.g. 'SIZE' and 'UID'.
+// They must not replace the volume with the next plan.
+func TestAccDockerVolume_driverOptsNoDrift(t *testing.T) {
+	var v volume.Volume
+	resourceName := "docker_volume.foo"
+	config := loadTestConfiguration(t, RESOURCE, "docker_volume", "testAccDockerVolumeDriverOptsNoDrift")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					checkDockerVolumeCreated(resourceName, &v),
+					resource.TestCheckResourceAttr(resourceName, "driver", "local"),
+					resource.TestCheckResourceAttrSet(resourceName, "mountpoint"),
+					resource.TestCheckResourceAttr(resourceName, "driver_opts.%", "3"),
+					resource.TestCheckResourceAttr(resourceName, "driver_opts.type", "tmpfs"),
+					resource.TestCheckResourceAttr(resourceName, "driver_opts.device", "tmpfs"),
+					resource.TestCheckResourceAttr(resourceName, "driver_opts.o", "size=10m,uid=1000,gid=1000"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				ResourceName:      resourceName,
 				ImportState:       true,
 				ImportStateVerify: true,
 			},
