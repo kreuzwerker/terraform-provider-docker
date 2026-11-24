@@ -26,6 +26,12 @@ func TestAccDockerRegistryImageResource_build_insecure_registry(t *testing.T) {
 					resource.TestCheckResourceAttrSet("docker_registry_image.foo", "sha256_digest"),
 				),
 			},
+			{
+				// neither the built image nor the pushed image may show a diff after the apply
+				Config:             fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_registry_image", "testBuildDockerRegistryImageNoKeepConfig"), "http://127.0.0.1:15001", pushOptions.Name, context),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
 		},
 		CheckDestroy: testDockerRegistryImageNotInRegistry(pushOptions),
 	})
@@ -80,8 +86,9 @@ func TestAccDockerRegistryImageResource_pushMissingImage(t *testing.T) {
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
-				Config:      loadTestConfiguration(t, RESOURCE, "docker_registry_image", "testDockerRegistryImagePushMissingConfig"),
-				ExpectError: regexp.MustCompile("An image does not exist locally"),
+				Config: loadTestConfiguration(t, RESOURCE, "docker_registry_image", "testDockerRegistryImagePushMissingConfig"),
+				// Docker: 'An image does not exist locally with the tag', Podman: 'failed to find image ...: image not known'
+				ExpectError: regexp.MustCompile("An image does not exist locally|image not known"),
 			},
 		},
 	})

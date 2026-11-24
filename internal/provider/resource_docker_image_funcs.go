@@ -40,7 +40,7 @@ func resourceDockerImageCreate(ctx context.Context, d *schema.ResourceData, meta
 
 	if value, ok := d.GetOk("build"); ok {
 		for _, rawBuild := range value.(*schema.Set).List() {
-			shouldReturn, d1 := buildImage(ctx, rawBuild, client, imageName)
+			shouldReturn, d1 := buildImage(ctx, rawBuild, client, imageName, isPodman(ctx, meta))
 			if shouldReturn {
 				return d1
 			}
@@ -55,7 +55,7 @@ func resourceDockerImageCreate(ctx context.Context, d *schema.ResourceData, meta
 	return resourceDockerImageRead(ctx, d, meta)
 }
 
-func buildImage(ctx context.Context, rawBuild interface{}, client *client.Client, imageName string) (bool, diag.Diagnostics) {
+func buildImage(ctx context.Context, rawBuild interface{}, client *client.Client, imageName string, engineIsPodman bool) (bool, diag.Diagnostics) {
 	rawBuildValue := rawBuild.(map[string]interface{})
 	useLegacyBuilder, _ := rawBuildValue["use_legacy_builder"].(bool)
 	// now we need to determine whether we can use buildx or need to use the legacy builder
@@ -92,7 +92,7 @@ func buildImage(ctx context.Context, rawBuild interface{}, client *client.Client
 		}
 	} else {
 
-		err := legacyBuildDockerImage(ctx, rawBuildValue, imageName, client)
+		err := legacyBuildDockerImage(ctx, rawBuildValue, imageName, client, engineIsPodman)
 		if err != nil {
 			return true, diag.Errorf("Error running legacy build: %v", err)
 		}
@@ -122,7 +122,7 @@ func resourceDockerImageRead(ctx context.Context, d *schema.ResourceData, meta i
 		return nil
 	}
 
-	repoDigest := determineRepoDigest(imageName, foundImage)
+	repoDigest := determineRepoDigest(imageName, foundImage, preferredImageDigest(ctx, meta, client, foundImage))
 
 	// TODO mavogel: remove the appended name from the ID
 	d.SetId(foundImage.ID + d.Get("name").(string))
@@ -153,7 +153,7 @@ func resourceDockerImageDelete(ctx context.Context, d *schema.ResourceData, meta
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
 	}
 	// TODO mavogel: add retries. see e.g. service updateFailsAndRollbackConvergeConfig test
-	err = removeImage(ctx, d, client)
+	err = removeImage(ctx, d, client, meta)
 	if err != nil {
 		return diag.Errorf("Unable to remove Docker image: %s", err)
 	}
@@ -184,7 +184,7 @@ func searchLocalImages(ctx context.Context, client *client.Client, data Data, im
 	return nil, nil
 }
 
-func removeImage(ctx context.Context, d *schema.ResourceData, client *client.Client) error {
+func removeImage(ctx context.Context, d *schema.ResourceData, client *client.Client, meta interface{}) error {
 	var data Data
 
 	if keepLocally := d.Get("keep_locally").(bool); keepLocally {
@@ -206,8 +206,13 @@ func removeImage(ctx context.Context, d *schema.ResourceData, client *client.Cli
 	}
 
 	if foundImage != nil {
+		forceRemove := d.Get("force_remove").(bool)
+		if forceRemove && isPodman(ctx, meta) {
+			return forceRemovePodmanImage(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), imageName, foundImage)
+		}
+
 		imageDeleteResponseItems, err := client.ImageRemove(ctx, imageName, image.RemoveOptions{
-			Force: d.Get("force_remove").(bool),
+			Force: forceRemove,
 		})
 		if err != nil {
 			return err
@@ -217,6 +222,64 @@ func removeImage(ctx context.Context, d *schema.ResourceData, client *client.Cli
 	}
 
 	return nil
+}
+
+// forceRemovePodmanImage removes an image from Podman the way Docker does it if the removal is
+// forced. Docker only removes the name of an image which is in use and keeps the containers.
+// Podman, depending on its version, removes the containers using the image, including running
+// ones, or refuses to remove the image. So the image is removed without force first and
+// is only untagged if a container uses it.
+func forceRemovePodmanImage(ctx context.Context, client *client.Client, podmanVersion string, imageName string, foundImage *image.Summary) error {
+	imageDeleteResponseItems, err := client.ImageRemove(ctx, imageName, image.RemoveOptions{})
+	if err == nil {
+		indentedImageDeleteResponseItems, _ := json.MarshalIndent(imageDeleteResponseItems, "", "\t")
+		log.Printf("[DEBUG] Deleted image items: \n%s", indentedImageDeleteResponseItems)
+		return nil
+	}
+	if !errdefs.IsConflict(err) {
+		return err
+	}
+
+	repoTag := findRepoTag(imageName, foundImage.RepoTags)
+	if repoTag == "" {
+		return fmt.Errorf("image %s is in use by a container and has no tag which could be removed instead: %w", imageName, err)
+	}
+
+	log.Printf("[DEBUG] Image %s is in use by a container, only removing its tag %s", imageName, repoTag)
+	tagIndex := strings.LastIndex(repoTag, ":")
+	if err := podmanUntagImage(ctx, client, podmanVersion, foundImage.ID, repoTag[:tagIndex], repoTag[tagIndex+1:]); err != nil {
+		return fmt.Errorf("unable to untag image %s: %w", imageName, err)
+	}
+
+	return nil
+}
+
+// findRepoTag returns the tag of an image ('<repository>:<tag>' as reported by the engine)
+// the image name refers to. It returns an empty string if the image name refers to the
+// image by an ID or a digest.
+func findRepoTag(imageName string, repoTags []string) string {
+	if imageDigest(imageName) != "" {
+		return ""
+	}
+
+	names := []string{imageName}
+	if isFamiliarImageName(imageName) {
+		// Podman resolves a short name to an image which was built locally as well
+		names = append(names, "localhost/"+imageName)
+	}
+
+	for _, name := range names {
+		for _, repoTag := range repoTags {
+			if strings.Contains(repoTag, "@") || !strings.Contains(repoTag, ":") {
+				continue
+			}
+			if imageNamesEqual(name, repoTag) {
+				return repoTag
+			}
+		}
+	}
+
+	return ""
 }
 
 func fetchLocalImages(ctx context.Context, data *Data, client *client.Client) error {
@@ -377,7 +440,7 @@ func findImage(ctx context.Context, imageName string, client *client.Client, aut
 	return nil, fmt.Errorf("unable to find or pull image %s", imageName)
 }
 
-func legacyBuildDockerImage(ctx context.Context, rawBuild map[string]interface{}, imageName string, client *client.Client) error {
+func legacyBuildDockerImage(ctx context.Context, rawBuild map[string]interface{}, imageName string, client *client.Client, engineIsPodman bool) error {
 	var (
 		err error
 	)
@@ -393,8 +456,22 @@ func legacyBuildDockerImage(ctx context.Context, rawBuild map[string]interface{}
 
 	buildContext := rawBuild["context"].(string)
 
-	// Each build must have its own session. Never reuse buildKitSession!
-	buildKitSession, sessionDone := enableBuildKitIfSupported(ctx, client, &buildOptions)
+	var (
+		buildKitSession *session.Session
+		sessionDone     chan struct{}
+	)
+	if engineIsPodman {
+		// The build endpoint of Podman is served by Buildah. There is no BuildKit in the engine,
+		// so there is no session to attach to and nothing which could provide the secrets.
+		if secrets, ok := rawBuild["secrets"].([]interface{}); ok && len(secrets) > 0 {
+			return fmt.Errorf("build secrets are not supported by the legacy builder on Podman. Remove 'use_legacy_builder' and do not set DOCKER_BUILDKIT=0 to build the image with buildx")
+		}
+		log.Printf("[DEBUG] Podman detected, building without a BuildKit session")
+		buildOptions.Version = dockerBuildTypes.BuilderV1
+	} else {
+		// Each build must have its own session. Never reuse buildKitSession!
+		buildKitSession, sessionDone = enableBuildKitIfSupported(ctx, client, &buildOptions)
+	}
 	// If Buildkit is enabled, try to parse and use secrets if present.
 	if buildKitSession != nil {
 		if secretsRaw, secretsDefined := rawBuild["secrets"]; secretsDefined {
