@@ -82,6 +82,51 @@ func flattenContainerNetworks(in *container.NetworkSettings) []interface{} {
 	return out
 }
 
+// connectedNetworksAdvanced returns the configured networks of a container it is still connected
+// to, and true if it was disconnected from at least one of them. A network is configured by its
+// name or its ID, while the engines report the endpoints of a container by the name of the network
+// and Podman reports the name as the ID as well. So a configured network which is not found among
+// the endpoints is resolved with resolveNetwork, which returns the name and the ID of the network
+// or false if they are not known. A network which cannot be resolved counts as connected: the
+// container is only reported as disconnected if this is certain.
+func connectedNetworksAdvanced(configured []interface{}, endpoints map[string]*network.EndpointSettings, resolveNetwork func(nameOrID string) (string, string, bool)) ([]interface{}, bool) {
+	isConnected := func(nameOrID string) bool {
+		if _, ok := endpoints[nameOrID]; ok {
+			return true
+		}
+		for _, endpoint := range endpoints {
+			if endpoint != nil && endpoint.NetworkID == nameOrID {
+				return true
+			}
+		}
+		return false
+	}
+
+	connected := make([]interface{}, 0, len(configured))
+	for _, rawNetwork := range configured {
+		configuredNetwork, ok := rawNetwork.(map[string]interface{})
+		if !ok {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		nameOrID, _ := configuredNetwork["name"].(string)
+		if nameOrID == "" || isConnected(nameOrID) {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		if resolveNetwork == nil {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		name, id, ok := resolveNetwork(nameOrID)
+		if !ok || isConnected(name) || isConnected(id) {
+			connected = append(connected, rawNetwork)
+		}
+	}
+
+	return connected, len(connected) != len(configured)
+}
+
 func flattenContainerNetworksAdvanced(in map[string]*network.EndpointSettings) *schema.Set {
 	out := make([]interface{}, 0)
 	if len(in) == 0 {
