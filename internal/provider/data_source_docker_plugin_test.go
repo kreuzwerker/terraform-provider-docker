@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"os"
 	"os/exec"
 	"testing"
 
@@ -9,6 +10,11 @@ import (
 
 func TestAccDockerPluginDataSource_basic(t *testing.T) {
 	pluginName := "tiborvass/sample-volume-plugin"
+	// The plugin is installed before resource.Test, so the test has to be skipped here as well.
+	// Without 'TF_ACC' the test is skipped by resource.Test and must not require an engine.
+	if os.Getenv(resource.EnvTfAcc) != "" {
+		skipIfPodman(t, podmanNoPluginsReason)
+	}
 	// This fails if the plugin is already installed.
 	if err := exec.Command("docker", "plugin", "install", pluginName).Run(); err != nil {
 		t.Fatal(err)
@@ -19,7 +25,7 @@ func TestAccDockerPluginDataSource_basic(t *testing.T) {
 		}
 	}()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoPluginsReason) },
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{

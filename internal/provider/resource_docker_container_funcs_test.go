@@ -14,7 +14,8 @@ import (
 func TestDockerContainer_DeleteMissingContainer(t *testing.T) {
 	meta := &ProviderConfig{
 		DefaultConfig: &Config{
-			Host: "unix:///var/run/docker.sock",
+			// the host the provider uses by default: DOCKER_HOST, the Docker socket or a Podman socket
+			Host: defaultHost(),
 		},
 	}
 

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -806,7 +805,7 @@ func TestAccDockerContainer_uploadSource(t *testing.T) {
 
 		// we directly exec the container and print the creation timestamp
 		// which is easier to use the native docker sdk, by creating, running and attaching a reader to the command.
-		execResponse, err := exec.Command("docker", "exec", "-t", "tf-test", "find", "/terraform", "-maxdepth", "1", "-name", "test.txt", "-printf", "%CY-%Cm-%Cd").Output()
+		execResponse, err := testAccContainerCLI(t, "exec", "-t", "tf-test", "find", "/terraform", "-maxdepth", "1", "-name", "test.txt", "-printf", "%CY-%Cm-%Cd").Output()
 		if err != nil {
 			return fmt.Errorf("Unable to exec command: %s", err)
 		}
@@ -1058,9 +1057,26 @@ func TestAccDockerContainer_device(t *testing.T) {
 			return fmt.Errorf("Unable to create a exec instance on container: %s", err)
 		}
 
-		startExecOpts := container.ExecStartOptions{}
+		// Podman refuses to start an exec instance without an attached stream unless it is detached
+		startExecOpts := container.ExecStartOptions{Detach: testAccIsPodman(t)}
 		if err := client.ContainerExecStart(ctx, exec.ID, startExecOpts); err != nil {
 			return fmt.Errorf("Unable to run exec a instance on container: %s", err)
+		}
+
+		// a detached exec instance is still running when the start call returns
+		execDeadline := time.Now().Add(30 * time.Second)
+		for {
+			execInspect, err := client.ContainerExecInspect(ctx, exec.ID)
+			if err != nil {
+				return fmt.Errorf("Unable to inspect the exec instance on container: %s", err)
+			}
+			if !execInspect.Running {
+				break
+			}
+			if time.Now().After(execDeadline) {
+				return fmt.Errorf("exec instance on container is still running after 30 seconds")
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 
 		srcPath := "/tmp/test.txt"

@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"github.com/terraform-providers/terraform-provider-docker/internal/acctest"
 )
 
 var (
@@ -131,24 +132,107 @@ func TestAccDockerProvider_WithDisabledRegistryAuth(t *testing.T) {
 	})
 }
 
+const (
+	// podmanNoSwarmReason is the reason to skip tests of Docker Swarm features on Podman.
+	podmanNoSwarmReason = "Podman does not support Docker Swarm (services, configs, nodes, overlay and ingress networks)"
+	// podmanNoPluginsReason is the reason to skip tests of Docker plugins on Podman.
+	podmanNoPluginsReason = "Podman does not support Docker plugins"
+	// podmanNoClusterVolumesReason is the reason to skip tests of cluster volumes on Podman.
+	podmanNoClusterVolumesReason = "Podman does not support cluster (CSI) volumes, they require Docker Swarm"
+)
+
 func testAccPreCheck(t *testing.T) {
-	cmd := exec.Command("docker", "version")
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Docker must be available: %s", err)
-	}
-
-	cmd = exec.Command("docker", "node", "ls")
-	if err := cmd.Run(); err != nil {
-		cmd = exec.Command("docker", "swarm", "init", "--advertise-addr", "127.0.0.1")
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("Docker swarm could not be initialized: %s", err)
-		}
-	}
-
 	err := testAccProvider.Configure(context.Background(), terraform.NewResourceConfigRaw(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	cmd := testAccContainerCLI(t, "version")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Docker must be available: %s", err)
+	}
+
+	// Podman has no swarm mode. The tests which need it are skipped with skipIfPodman.
+	if testAccIsPodman(t) {
+		return
+	}
+
+	cmd = testAccContainerCLI(t, "node", "ls")
+	if err := cmd.Run(); err != nil {
+		cmd = testAccContainerCLI(t, "swarm", "init", "--advertise-addr", "127.0.0.1")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("Docker swarm could not be initialized: %s", err)
+		}
+	}
+}
+
+// testAccProviderConfig returns the configuration of the "main" provider instance.
+// The provider is configured from the environment if testAccPreCheck was not called yet,
+// so the helpers which rely on it can be used before resource.Test as well.
+func testAccProviderConfig(t *testing.T) *ProviderConfig {
+	t.Helper()
+
+	if testAccProvider.Meta() == nil {
+		err := testAccProvider.Configure(context.Background(), terraform.NewResourceConfigRaw(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return testAccProvider.Meta().(*ProviderConfig)
+}
+
+// testAccIsPodman returns true if the acceptance tests run against Podman
+// instead of Docker. The engine is detected with the client of the provider.
+func testAccIsPodman(t *testing.T) bool {
+	t.Helper()
+
+	engine, err := testAccProviderConfig(t).Engine(context.Background())
+	if err != nil {
+		t.Fatalf("failed to detect the container engine: %s", err)
+	}
+
+	return engine.IsPodman
+}
+
+// skipIfPodman skips the test if it runs against Podman, e.g. because it covers a
+// feature Podman does not support. Tests which are guarded by 'TF_ACC' must call it
+// in their 'PreCheck' after testAccPreCheck, so no engine is needed to skip them.
+func skipIfPodman(t *testing.T, reason string) {
+	t.Helper()
+
+	if testAccIsPodman(t) {
+		t.Skipf("Skipping test on Podman: %s", reason)
+	}
+}
+
+// skipIfNotPodman skips the test unless it runs against Podman.
+func skipIfNotPodman(t *testing.T) {
+	t.Helper()
+
+	if !testAccIsPodman(t) {
+		t.Skip("Skipping test: it only applies to Podman")
+	}
+}
+
+// testAccContainerCLI returns the command which runs the container CLI with the given
+// arguments against the engine of the tests. The CLI is 'docker' for Docker and 'podman'
+// for Podman (if it is installed) and can be overridden with 'TEST_CONTAINER_CLI'.
+func testAccContainerCLI(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+
+	isPodman := testAccIsPodman(t)
+
+	return acctest.Command(acctest.ContainerCLI(isPodman), isPodman, testAccProviderConfig(t).DefaultConfig.Host, args...)
+}
+
+// testAccDockerCLI returns the command which runs the Docker CLI with the given arguments
+// against the engine of the tests. Use it only for commands the Podman CLI does not have,
+// like 'docker buildx', and testAccContainerCLI for everything else.
+func testAccDockerCLI(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+
+	return acctest.Command(acctest.DockerCLI, testAccIsPodman(t), testAccProviderConfig(t).DefaultConfig.Host, args...)
 }
 
 // testAccCheckNvidiaGPURequired skips test if NVIDIA GPU is not available for CDI testing

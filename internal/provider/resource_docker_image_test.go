@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -129,11 +128,11 @@ func TestAccDockerImage_basic(t *testing.T) {
 	// run a Docker container which refers the Docker image to test "force_remove" option
 	containerName := "test-docker-image-force-remove"
 	ctx := context.Background()
-	if err := exec.Command("docker", "run", "--rm", "-d", "--name", containerName, "alpine:3.16.0", "tail", "-f", "/dev/null").Run(); err != nil {
+	if err := testAccContainerCLI(t, "run", "--rm", "-d", "--name", containerName, "alpine:3.16.0", "tail", "-f", "/dev/null").Run(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := exec.Command("docker", "stop", containerName).Run(); err != nil {
+		if err := testAccContainerCLI(t, "stop", containerName).Run(); err != nil {
 			t.Logf("failed to stop the Docker container %s: %v", containerName, err)
 		}
 	}()

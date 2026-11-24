@@ -3,7 +3,6 @@ package actiontests
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -45,10 +44,10 @@ action "docker_image_save" "save_busybox" {
   config {
     images   = [docker_image.busybox.name]
     output   = %q
-    platform = "linux/amd64"
+    %s
   }
 }
-`, archivePath),
+`, archivePath, imagePlatformArgument()),
 				PostApplyFunc: func() {
 					stat, err := os.Stat(archivePath)
 					if err != nil {
@@ -64,8 +63,20 @@ action "docker_image_save" "save_busybox" {
 	})
 }
 
+// imagePlatformArgument returns the 'platform' argument of the image save and load actions.
+// Selecting a platform requires API version 1.48, but the Docker compatible API of Podman
+// is version 1.41, so on Podman the actions are tested without it.
+func imagePlatformArgument() string {
+	detectTestEngine()
+	if testEngineIsPodman {
+		return ""
+	}
+
+	return `platform = "linux/amd64"`
+}
+
 func runDockerCommand(args ...string) error {
-	command := exec.Command("docker", args...)
+	command := containerCLI(args...)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %s", err, string(output))
 	}
@@ -117,10 +128,10 @@ action "docker_image_load" "load_archive" {
   config {
     source   = %q
     quiet    = true
-    platform = "linux/amd64"
+    %s
   }
 }
-`, archivePath),
+`, archivePath, imagePlatformArgument()),
 				PostApplyFunc: func() {
 					if err := runDockerCommand("image", "inspect", imageTag); err != nil {
 						t.Fatalf("expected loaded image %q to exist: %s", imageTag, err)

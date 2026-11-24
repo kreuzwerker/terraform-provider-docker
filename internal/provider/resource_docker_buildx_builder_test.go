@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"os/exec"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
@@ -36,7 +35,8 @@ func TestAccDockerBuildxBuilder_OutOfBandDeletion(t *testing.T) {
 			{
 				// This step simulates the external deletion or non-existence of the resource
 				PreConfig: func() {
-					if err := exec.Command("docker", "buildx", "rm", "foo").Run(); err != nil {
+					// buildx is a plugin of the Docker CLI, which is needed for Podman as well
+					if err := testAccDockerCLI(t, "buildx", "rm", "foo").Run(); err != nil {
 						t.Fatalf("failed to delete resource externally: %v", err)
 					}
 				},
