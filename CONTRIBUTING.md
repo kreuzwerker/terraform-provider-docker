@@ -90,6 +90,45 @@ make testacc_setup
 TF_LOG=DEBUG TF_ACC=1 go test -v ./internal/provider -run ^TestAccDockerContainer_nostart$
 ```
 
+### Acceptance tests against Podman
+
+The provider supports [Podman](https://podman.io/) as well, so changes to resources should also be tested against it.
+You need the `podman` CLI, the suite is run against Podman 4.9 and 5.7. A Docker daemon is not required,
+the Docker CLI with the buildx plugin is only used by the `TestAccDockerBuildxBuilder` tests.
+The make targets start the Podman API service if it does not listen already and export `DOCKER_HOST` for the tests.
+Run them as a regular user to test rootless Podman and as root to test rootful Podman:
+
+```sh
+# run the whole suite: setup, tests of all packages and cleanup
+make testacc_podman
+
+# run a part of the suite
+make testacc_podman TESTARGS='-run ^TestAccDockerNetwork'
+
+# or step by step
+## setup the Podman API service, the test registries and the test images
+make testacc_podman_setup
+
+## run a single test, DOCKER_HOST is the socket which is printed by the setup
+DOCKER_HOST=unix:///run/user/$(id -u)/podman/podman.sock TF_LOG=INFO TF_ACC=1 go test -v ./internal/provider -timeout 360s -run ^TestAccDockerContainer_basic$
+
+## run the integration tests, which check complex setups for drift
+DOCKER_HOST=unix:///run/user/$(id -u)/podman/podman.sock TF_ACC=1 go test -v ./internal/actiontests -timeout 30m -run ^TestAccDockerIntegration
+
+## cleanup the local testing resources and stop the service if the setup started it
+make testacc_podman_cleanup
+```
+
+Some hints:
+
+- To use another socket, export `DOCKER_HOST` with a `unix://` address before you call the make targets.
+- The setup marks the test registries as insecure in a `registries.conf.d` drop-in of Podman
+  (`/etc/containers` as root, `~/.config/containers` otherwise), the cleanup removes it again.
+- The tests use the `podman` CLI if the engine is Podman. Set `TEST_CONTAINER_CLI=docker` to use the Docker CLI instead.
+- Tests of features which Podman lacks, like swarm services, are skipped. Use `skipIfPodman(t, reason)` in the `PreCheck`
+  for such a test and `skipIfNotPodman(t)` for a test which only applies to Podman.
+- Rootless and rootful Podman do not share images, networks or ports. Run `make testacc_podman_cleanup` before you switch between them.
+
 ### Update the documentation
 
 Furthermore, run the generation and linters for the documentation:
