@@ -1,0 +1,123 @@
+name: Podman Acc Tests
+on:
+  push:
+    branches:
+      - master
+      - "release/**"
+    paths:
+      - '**.go'
+      - go.mod
+      - go.sum
+      - '.github/workflows/**'
+  pull_request:
+    types: ['opened', 'synchronize']
+    paths:
+      - '**.go'
+      - go.mod
+      - go.sum
+      - '.github/workflows/**'
+
+env:
+  GOPROXY: https://proxy.golang.org,direct
+  DEBIAN_FRONTEND: noninteractive
+  GO_VERSION: "1.26.11"
+  TESTSUITE_TIMEOUT: "1200s"
+
+jobs:
+  podman-acc-test:
+    # ubuntu-24.04 ships Podman 4.9, older images ship Podman 3 without netavark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        terraform_version:
+          - '1.8.x'
+        podman_mode:
+          - rootless
+          - rootful
+        resource_type:
+          - 'TestAccDockerBuildxBuilder'
+          - 'TestAccDockerCompose'
+          # Swarm and plugins are not supported by Podman, these tests check the reported errors
+          - 'TestAccDocker(Config|Plugin|Service)'
+          - 'TestAccDockerContainer'
+          - 'TestAccDockerImage'
+          - 'TestAccDockerIntegration'
+          - 'TestAccDockerLogs'
+          - 'TestAccDockerNetwork'
+          - 'TestAccDockerProvider'
+          - 'TestAccDockerRegistryImage'
+          - 'TestAccDockerRegistryMultiarchImageDataSource'
+          - 'TestAccDockerSecret'
+          - 'TestAccDockerTag'
+          - 'TestAccDockerVolume'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Setup cookies
+        run: |
+          cat /etc/issue
+          bash scripts/gogetcookie.sh
+      - uses: hashicorp/setup-terraform@5e8dbf3c6d9deaf4193ca7a8fb23f2ac83bb6c85 # v4
+        with:
+          terraform_version: ${{ matrix.terraform_version }}
+          terraform_wrapper: false
+      - name: Set up Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap
+          # rootless Podman needs subordinate ids for the user
+          if ! grep -q "^$(id -un):" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
+          fi
+      - name: Enable rootless Podman socket
+        if: ${{ matrix.podman_mode == 'rootless' }}
+        run: |
+          # the systemd user manager is not started for the user of the runner by default
+          sudo loginctl enable-linger "$(id -un)"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          # 'make testacc_podman_setup' starts the service itself if the socket could not be enabled
+          timeout 60 sh -c 'until systemctl --user enable --now podman.socket; do sleep 2; done' \
+            || echo "::warning::could not enable the rootless podman.socket with systemd"
+          {
+            echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+            echo "DOCKER_HOST=unix://${XDG_RUNTIME_DIR}/podman/podman.sock"
+            echo "RUN_AS=env"
+          } >> "$GITHUB_ENV"
+      - name: Enable rootful Podman socket
+        if: ${{ matrix.podman_mode == 'rootful' }}
+        run: |
+          sudo systemctl enable --now podman.socket
+          # the setup, the tests and the cleanup run as root to use the rootful socket and configuration
+          {
+            echo "DOCKER_HOST=unix:///run/podman/podman.sock"
+            echo "RUN_AS=sudo -H --preserve-env=DOCKER_HOST,TF_ACC,TF_LOG env"
+          } >> "$GITHUB_ENV"
+      - name: Setup acceptance tests
+        run: ${RUN_AS} "PATH=${PATH}" make testacc_podman_setup
+      - name: Used podman version
+        run: |
+          ${RUN_AS} "PATH=${PATH}" podman --remote --url "${DOCKER_HOST}" version
+          ${RUN_AS} "PATH=${PATH}" podman --remote --url "${DOCKER_HOST}" info
+      - name: Run acceptance tests
+        env:
+          TF_LOG: INFO
+          TF_ACC: 1
+          RESOURCE_TYPE: ${{ matrix.resource_type }}
+        run: ${RUN_AS} "PATH=${PATH}" go test -v ./internal/... -timeout "${TESTSUITE_TIMEOUT}" -run "${RESOURCE_TYPE}"
+      - name: Podman state after failed tests
+        if: ${{ failure() }}
+        run: |
+          ${RUN_AS} "PATH=${PATH}" podman --remote --url "${DOCKER_HOST}" ps --all || true
+          if [ "${{ matrix.podman_mode }}" = "rootless" ]; then
+            journalctl --user --unit podman.service --no-pager --lines 200 || true
+          else
+            sudo journalctl --unit podman.service --no-pager --lines 200 || true
+          fi
+      - name: Cleanup acceptance tests
+        if: ${{ always() }}
+        run: ${RUN_AS} "PATH=${PATH}" make testacc_podman_cleanup

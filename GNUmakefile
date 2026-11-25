@@ -12,7 +12,7 @@ BINARY=terraform-provider-${NAME}
 VERSION=9.9.9
 OS_ARCH=$(shell go env GOHOSTOS)_$(shell go env GOHOSTARCH)
 
-.PHONY: build test testacc fmt fmtcheck test-compile website-link-check website-lint website-lint-fix
+.PHONY: build test testacc testacc_podman fmt fmtcheck test-compile website-link-check website-lint website-lint-fix
 
 default: build
 
@@ -59,6 +59,15 @@ testacc: fmtcheck
 
 testacc_cleanup: fmtcheck
 	@sh -c "'$(CURDIR)/scripts/testacc_cleanup.sh'"
+
+testacc_podman_setup: fmtcheck
+	@sh -c "'$(CURDIR)/scripts/testacc_podman_setup.sh'"
+
+testacc_podman: fmtcheck
+	@TESTARGS="$(TESTARGS)" sh -c "'$(CURDIR)/scripts/testacc_podman_full.sh'"
+
+testacc_podman_cleanup: fmtcheck
+	@sh -c "'$(CURDIR)/scripts/testacc_podman_cleanup.sh'"
 
 compile: fmtcheck
 	@sh -c "curl -sL https://git.io/goreleaser | bash -s -- --rm-dist --skip-publish --snapshot --skip-sign"
