@@ -64,7 +64,7 @@ func (p *frameworkProvider) Schema(ctx context.Context, req provider.SchemaReque
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
-				MarkdownDescription: "The Docker daemon address. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows.",
+				MarkdownDescription: "The address of the Docker daemon or the Podman API service. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows. If the socket of Docker is not found, the socket of Podman is used.",
 				Optional:            true,
 			},
 			"context": schema.StringAttribute{
