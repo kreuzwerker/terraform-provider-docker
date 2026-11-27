@@ -122,6 +122,8 @@ func podmanNetworkGateway(reported string) string {
 // podmanIPAMConfigsEquivalent returns true if the configured IPAM configuration describes the one in
 // the state. In contrast to Docker, Podman always reports the gateway of a subnet, even if it was
 // generated, and adds a generated subnet for an address family which is enabled but not configured.
+// A subnet without a configured gateway only matches the gateway Podman generates for it. Any other
+// gateway was set on purpose, e.g. by a previous configuration, and is a difference.
 func podmanIPAMConfigsEquivalent(configured, state []network.IPAMConfig) bool {
 	matched := make([]bool, len(state))
 	configuredFamilies := make(map[bool]bool, 2)
@@ -142,7 +144,11 @@ func podmanIPAMConfigsEquivalent(configured, state []network.IPAMConfig) bool {
 		matched[stateIndex] = true
 
 		stateConfig := state[stateIndex]
-		if configuredConfig.Gateway != "" && !ipAddressesEqual(configuredConfig.Gateway, stateConfig.Gateway) {
+		if configuredConfig.Gateway != "" {
+			if !ipAddressesEqual(configuredConfig.Gateway, stateConfig.Gateway) {
+				return false
+			}
+		} else if !isPodmanGeneratedGateway(stateConfig.Subnet, stateConfig.Gateway) {
 			return false
 		}
 		if configuredConfig.IPRange != stateConfig.IPRange {
@@ -161,6 +167,33 @@ func podmanIPAMConfigsEquivalent(configured, state []network.IPAMConfig) bool {
 	}
 
 	return true
+}
+
+// isPodmanGeneratedGateway returns true if the gateway is the one Podman generates for a subnet without
+// a configured gateway: the first address of the subnet, or none at all.
+func isPodmanGeneratedGateway(subnet, gateway string) bool {
+	if gateway == "" {
+		return true
+	}
+
+	_, network, err := net.ParseCIDR(subnet)
+	if err != nil {
+		// nothing to compare the gateway to
+		return true
+	}
+
+	firstIP := make(net.IP, len(network.IP))
+	copy(firstIP, network.IP)
+	for i := len(firstIP) - 1; i >= 0; i-- {
+		firstIP[i]++
+		if firstIP[i] != 0 {
+			break
+		}
+	}
+
+	gatewayIP := net.ParseIP(gateway)
+
+	return gatewayIP != nil && gatewayIP.Equal(firstIP)
 }
 
 // nonEmptyIPAMConfigs drops the IPAM configurations without any setting. While the diff is customized, the

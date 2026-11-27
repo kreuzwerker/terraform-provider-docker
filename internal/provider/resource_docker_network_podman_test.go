@@ -174,6 +174,28 @@ func TestPodmanIPAMConfigsEquivalent(t *testing.T) {
 			expected:   true,
 		},
 		{
+			name:       "Should match a generated IPv6 gateway",
+			configured: []network.IPAMConfig{{Subnet: "fd00:1::/64"}},
+			state:      []network.IPAMConfig{{Subnet: "fd00:1::/64", Gateway: "fd00:1::1"}},
+			expected:   true,
+		},
+		{
+			name:       "Should match a subnet without a gateway",
+			configured: []network.IPAMConfig{{Subnet: "10.0.1.0/24"}},
+			state:      []network.IPAMConfig{{Subnet: "10.0.1.0/24"}},
+			expected:   true,
+		},
+		{
+			name:       "Should not match a gateway which is not configured any more",
+			configured: []network.IPAMConfig{{Subnet: "10.0.1.0/24"}},
+			state:      []network.IPAMConfig{{Subnet: "10.0.1.0/24", Gateway: "10.0.1.254"}},
+		},
+		{
+			name:       "Should not match an IPv6 gateway which is not configured any more",
+			configured: []network.IPAMConfig{{Subnet: "fd00:1::/64"}},
+			state:      []network.IPAMConfig{{Subnet: "fd00:1::/64", Gateway: "fd00:1::fe"}},
+		},
+		{
 			name:       "Should not match a different gateway",
 			configured: []network.IPAMConfig{{Subnet: "10.0.1.0/24", Gateway: "10.0.1.254"}},
 			state:      []network.IPAMConfig{{Subnet: "10.0.1.0/24", Gateway: "10.0.1.1"}},
