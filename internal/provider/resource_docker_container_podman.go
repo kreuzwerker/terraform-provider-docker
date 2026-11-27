@@ -26,6 +26,19 @@ const podmanGenericRuntime = "oci"
 // implements the endpoint to update the resources and the restart policy of a container.
 const podmanFirstVersionWithContainerUpdate = 5
 
+// podmanFirstVersionWithDeviceRequests is the first major version of Podman whose Docker-compatible
+// API applies the device requests of a container. Older versions accept and ignore them.
+const podmanFirstVersionWithDeviceRequests = 5
+
+const (
+	// podmanNoGPURequestsReason is the reason why the 'gpus' attribute is unsupported on Podman.
+	podmanNoGPURequestsReason = "the Docker compatible API of Podman ignores GPU requests, the container would be started without a GPU. Request the CDI devices of the GPUs with 'device_requests' instead, e.g. the device ID 'nvidia.com/gpu=all'"
+	// podmanNoDeviceRequestsReason is the reason why device requests are unsupported on old versions of Podman.
+	podmanNoDeviceRequestsReason = "the Docker compatible API of Podman %s ignores device requests, the container would be started without the devices. Device requests need Podman %d or newer"
+	// podmanNoRuntimeSelectionReason is the reason why another runtime than the default one is unsupported on Podman.
+	podmanNoRuntimeSelectionReason = "the Docker compatible API of Podman cannot select the OCI runtime of a container, every container is run by the default runtime '%s' of the engine"
+)
+
 // containerUpdatableAttributes are the attributes of a container which are changed in place
 // with the update endpoint of the engine.
 var containerUpdatableAttributes = []string{
@@ -496,33 +509,69 @@ func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectRe
 	}
 }
 
-// podmanSupportsContainerUpdate returns true if the given version of Podman implements the endpoint
-// to update a container. An unknown version is assumed to support it.
-func podmanSupportsContainerUpdate(podmanVersion string) bool {
-	major, err := strconv.Atoi(strings.SplitN(podmanVersionNumberRegexp.FindString(podmanVersion), ".", 2)[0])
+// podmanMajorVersionAtLeast returns true if the given version of Podman is of the given major version
+// or a newer one. An unknown version is assumed to be new enough.
+func podmanMajorVersionAtLeast(podmanVersion string, major int) bool {
+	actual, err := strconv.Atoi(strings.SplitN(podmanVersionNumberRegexp.FindString(podmanVersion), ".", 2)[0])
 	if err != nil {
 		return true
 	}
 
-	return major >= podmanFirstVersionWithContainerUpdate
+	return actual >= major
 }
 
-// resourceDockerContainerCustomizeDiff replaces a container instead of updating it in place if
-// the engine is a version of Podman without the endpoint to update a container.
-// Docker and newer versions of Podman are not affected.
-func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
-	// nothing to update if the container is about to be created
-	if d.Id() == "" {
-		return nil
-	}
+// podmanSupportsContainerUpdate returns true if the given version of Podman implements the endpoint
+// to update a container. An unknown version is assumed to support it.
+func podmanSupportsContainerUpdate(podmanVersion string) bool {
+	return podmanMajorVersionAtLeast(podmanVersion, podmanFirstVersionWithContainerUpdate)
+}
 
-	changed := make([]string, 0)
-	for _, attribute := range containerUpdatableAttributes {
-		if d.HasChange(attribute) {
-			changed = append(changed, attribute)
+// podmanContainerUnsupportedSetting returns the error for the first setting of a container which
+// Podman would accept and silently ignore, so the container would not be what was asked for:
+// GPU requests, device requests on a version of Podman which ignores them and another OCI runtime
+// than the default one of the engine. The default runtime is only looked up if it is needed, an
+// empty one skips the check of the runtime.
+func podmanContainerUnsupportedSetting(gpus string, deviceRequests int, runtime string, podmanVersion string, defaultRuntime func() string) error {
+	if gpus != "" {
+		return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`gpus = %q` of docker_container", gpus), podmanNoGPURequestsReason))
+	}
+	if deviceRequests > 0 && !podmanMajorVersionAtLeast(podmanVersion, podmanFirstVersionWithDeviceRequests) {
+		return fmt.Errorf("%s", podmanUnsupportedMessage("`device_requests` of docker_container",
+			fmt.Sprintf(podmanNoDeviceRequestsReason, podmanVersion, podmanFirstVersionWithDeviceRequests)))
+	}
+	// 'oci' is what Podman reports as the runtime of every container
+	if runtime != "" && runtime != podmanGenericRuntime {
+		if engineRuntime := defaultRuntime(); engineRuntime != "" && engineRuntime != runtime {
+			return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`runtime = %q` of docker_container", runtime),
+				fmt.Sprintf(podmanNoRuntimeSelectionReason, engineRuntime)))
 		}
 	}
-	if len(changed) == 0 {
+
+	return nil
+}
+
+// resourceDockerContainerCustomizeDiff adapts the plan of a container to Podman. It fails the plan
+// for the settings Podman would silently ignore and replaces a container instead of updating it in
+// place if the engine is a version of Podman without the endpoint to update a container.
+// Docker is not affected.
+func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	gpus, _ := d.Get("gpus").(string)
+	runtime, _ := d.Get("runtime").(string)
+	deviceRequests := 0
+	if configuredDeviceRequests, ok := d.Get("device_requests").(*schema.Set); ok {
+		deviceRequests = configuredDeviceRequests.Len()
+	}
+
+	// only an existing container can be updated
+	changed := make([]string, 0)
+	if d.Id() != "" {
+		for _, attribute := range containerUpdatableAttributes {
+			if d.HasChange(attribute) {
+				changed = append(changed, attribute)
+			}
+		}
+	}
+	if len(changed) == 0 && gpus == "" && deviceRequests == 0 && (runtime == "" || runtime == podmanGenericRuntime) {
 		return nil
 	}
 
@@ -531,7 +580,25 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 		return nil
 	}
 	podmanVersion := providerConfig.PodmanVersion(ctx)
-	if podmanSupportsContainerUpdate(podmanVersion) {
+
+	defaultRuntime := func() string {
+		dockerClient, err := providerConfig.MakeClient(ctx, nil)
+		if err != nil {
+			log.Printf("[DEBUG] failed to create the client to look up the default runtime of Podman: %s", err)
+			return ""
+		}
+		info, err := dockerClient.Info(ctx)
+		if err != nil {
+			log.Printf("[DEBUG] failed to look up the default runtime of Podman: %s", err)
+			return ""
+		}
+		return info.DefaultRuntime
+	}
+	if err := podmanContainerUnsupportedSetting(gpus, deviceRequests, runtime, podmanVersion, defaultRuntime); err != nil {
+		return err
+	}
+
+	if len(changed) == 0 || podmanSupportsContainerUpdate(podmanVersion) {
 		return nil
 	}
 

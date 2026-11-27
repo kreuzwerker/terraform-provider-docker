@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/docker/docker/api/types/container"
@@ -693,5 +695,109 @@ func TestPodmanContainerForState_deviceRequests(t *testing.T) {
 	c = podmanContainerForState(testContainerResourceData(t, map[string]interface{}{}), podmanDefaultContainer(), podmanContainerLookups{})
 	if len(c.HostConfig.DeviceRequests) != 0 {
 		t.Fatalf("expected no device requests for a container without any, got %#v", c.HostConfig.DeviceRequests)
+	}
+}
+
+func TestPodmanContainerUnsupportedSetting(t *testing.T) {
+	crun := func() string { return "crun" }
+	unknown := func() string { return "" }
+
+	tests := []struct {
+		name           string
+		gpus           string
+		deviceRequests int
+		runtime        string
+		podmanVersion  string
+		defaultRuntime func() string
+		wantError      string
+	}{
+		{name: "nothing configured", podmanVersion: "4.9.3", defaultRuntime: crun},
+		{
+			name: "gpus", gpus: "all", podmanVersion: "5.7.0", defaultRuntime: crun,
+			wantError: "`gpus = \"all\"` of docker_container is not supported when the provider is connected to Podman: " + podmanNoGPURequestsReason,
+		},
+		{
+			name: "device requests on Podman 4", deviceRequests: 1, podmanVersion: "4.9.3", defaultRuntime: crun,
+			wantError: "`device_requests` of docker_container is not supported when the provider is connected to Podman: the Docker compatible API of Podman 4.9.3 " +
+				"ignores device requests, the container would be started without the devices. Device requests need Podman 5 or newer",
+		},
+		{name: "device requests on Podman 5", deviceRequests: 1, podmanVersion: "5.7.0", defaultRuntime: crun},
+		{name: "device requests on an unknown version", deviceRequests: 1, podmanVersion: "", defaultRuntime: crun},
+		{name: "the default runtime", runtime: "crun", podmanVersion: "4.9.3", defaultRuntime: crun},
+		{name: "the runtime as Podman reports it", runtime: "oci", podmanVersion: "4.9.3", defaultRuntime: func() string { t.Fatal("unexpected lookup of the default runtime"); return "" }},
+		{name: "no runtime", podmanVersion: "4.9.3", defaultRuntime: func() string { t.Fatal("unexpected lookup of the default runtime"); return "" }},
+		{
+			name: "another runtime", runtime: "runsc", podmanVersion: "5.7.0", defaultRuntime: crun,
+			wantError: "`runtime = \"runsc\"` of docker_container is not supported when the provider is connected to Podman: the Docker compatible API of Podman " +
+				"cannot select the OCI runtime of a container, every container is run by the default runtime 'crun' of the engine",
+		},
+		{name: "another runtime, unknown default runtime", runtime: "runsc", podmanVersion: "5.7.0", defaultRuntime: unknown},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := podmanContainerUnsupportedSetting(test.gpus, test.deviceRequests, test.runtime, test.podmanVersion, test.defaultRuntime)
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected no error, got %q", err)
+			case test.wantError != "" && (err == nil || err.Error() != test.wantError):
+				t.Fatalf("expected the error %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
+func TestResourceDockerContainerCustomizeDiff_unsupportedOnPodman(t *testing.T) {
+	ctx := context.Background()
+	containerResource := resourceDockerContainer()
+	engineInfo := func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/info") {
+			_, _ = w.Write([]byte(`{"DefaultRuntime":"crun","Runtimes":{"crun":{"path":"/usr/bin/crun"},"runsc":{"path":"/usr/bin/runsc"}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}
+	podman := func(t *testing.T) *ProviderConfig {
+		return newFakeEngineAPI(t, "1.41", podmanVersionResponse, engineInfo).providerConfig()
+	}
+	docker := func(t *testing.T) *ProviderConfig {
+		return newFakeEngineAPI(t, "1.48", dockerVersionResponse, engineInfo).providerConfig()
+	}
+
+	tests := []struct {
+		name      string
+		meta      func(t *testing.T) *ProviderConfig
+		config    map[string]interface{}
+		wantError string
+	}{
+		{name: "gpus on Podman", meta: podman, config: map[string]interface{}{"gpus": "all"}, wantError: "`gpus = \"all\"` of docker_container is not supported when the provider is connected to Podman"},
+		{name: "gpus on Docker", meta: docker, config: map[string]interface{}{"gpus": "all"}},
+		{
+			name: "device requests on Podman 4", meta: podman,
+			config:    map[string]interface{}{"device_requests": []interface{}{map[string]interface{}{"device_ids": []interface{}{"vendor.com/device=one"}}}},
+			wantError: "`device_requests` of docker_container is not supported when the provider is connected to Podman",
+		},
+		{
+			name: "device requests on Docker", meta: docker,
+			config: map[string]interface{}{"device_requests": []interface{}{map[string]interface{}{"device_ids": []interface{}{"vendor.com/device=one"}}}},
+		},
+		{name: "another runtime on Podman", meta: podman, config: map[string]interface{}{"runtime": "runsc"}, wantError: "every container is run by the default runtime 'crun' of the engine"},
+		{name: "the default runtime on Podman", meta: podman, config: map[string]interface{}{"runtime": "crun"}},
+		{name: "another runtime on Docker", meta: docker, config: map[string]interface{}{"runtime": "runsc"}},
+		{name: "a plain container on Podman", meta: podman, config: map[string]interface{}{}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			test.config["name"] = "tf-test"
+			test.config["image"] = "busybox:1.35.0"
+			_, err := containerResource.Diff(ctx, nil, terraform.NewResourceConfigRaw(test.config), test.meta(t))
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected the plan to pass, got %q", err)
+			case test.wantError != "" && (err == nil || !strings.Contains(err.Error(), test.wantError)):
+				t.Fatalf("expected the plan to fail with %q, got %v", test.wantError, err)
+			}
+		})
 	}
 }
