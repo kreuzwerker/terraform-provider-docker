@@ -604,8 +604,18 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 
 	log.Printf("[DEBUG] Podman %s cannot update a container in place, forcing the replacement for: %s", podmanVersion, strings.Join(changed, ", "))
 	for _, attribute := range changed {
+		// The count of a set of blocks only changes if a block is added or removed, so the changed
+		// attributes of the blocks have to force the replacement as well
 		if err := d.ForceNew(attribute); err != nil {
 			return fmt.Errorf("failed to force the replacement of the container for %s: %w", attribute, err)
+		}
+		for _, key := range d.GetChangedKeysPrefix(attribute) {
+			if key == attribute || !d.HasChange(key) {
+				continue
+			}
+			if err := d.ForceNew(key); err != nil {
+				return fmt.Errorf("failed to force the replacement of the container for %s: %w", key, err)
+			}
 		}
 	}
 
