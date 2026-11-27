@@ -54,6 +54,36 @@ func TestAccDockerBuildxBuilder_OutOfBandDeletion(t *testing.T) {
 	})
 }
 
+// TestAccDockerBuildxBuilder_GeneratedName creates a builder without a name. The name
+// buildx generates is stored in the state and must not be planned as a change afterwards.
+func TestAccDockerBuildxBuilder_GeneratedName(t *testing.T) {
+	config := `
+resource "docker_buildx_builder" "foo" {
+  docker_container {
+    image = "moby/buildkit:v0.22.0"
+  }
+}
+`
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet("docker_buildx_builder.foo", "name"),
+					resource.TestCheckResourceAttrPair("docker_buildx_builder.foo", "id", "docker_buildx_builder.foo", "name"),
+				),
+			},
+			{
+				Config:             config,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+		},
+	})
+}
+
 func TestProcessDriverOptions(t *testing.T) {
 	options := processDriverOptions(map[string]interface{}{
 		"image":          "moby/buildkit:v0.22.0",

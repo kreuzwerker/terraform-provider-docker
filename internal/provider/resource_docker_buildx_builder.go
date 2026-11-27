@@ -33,10 +33,11 @@ func resourceDockerBuildxBuilder() *schema.Resource {
 		Schema: map[string]*schema.Schema{
 			"name": {
 				Type:        schema.TypeString,
-				Default:     "",
 				Description: "The name of the Buildx builder. IF not specified, a random name will be generated.",
 				ForceNew:    true,
 				Optional:    true,
+				// the generated name is stored in the state and must not show up as a change
+				Computed: true,
 			},
 			"driver": {
 				Type:          schema.TypeString,
