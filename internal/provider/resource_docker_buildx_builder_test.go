@@ -1,11 +1,13 @@
 package provider
 
 import (
+	"fmt"
 	"reflect"
 	"sort"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 func TestAccDockerBuildxBuilder_DockerContainerDriver(t *testing.T) {
@@ -82,6 +84,55 @@ resource "docker_buildx_builder" "foo" {
 			},
 		},
 	})
+}
+
+// TestAccDockerBuildxBuilder_ChangeDockerContainer changes an attribute of the docker_container
+// block. A builder has no update, so the change has to replace it.
+func TestAccDockerBuildxBuilder_ChangeDockerContainer(t *testing.T) {
+	config := `
+resource "docker_buildx_builder" "foo" {
+  name = "tftest-buildx-change"
+  docker_container {
+    image          = "moby/buildkit:v0.22.0"
+    restart_policy = "%s"
+  }
+}
+`
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(config, "no"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_buildx_builder.foo", "docker_container.0.restart_policy", "no"),
+				),
+			},
+			{
+				Config: fmt.Sprintf(config, "always"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_buildx_builder.foo", "docker_container.0.restart_policy", "always"),
+				),
+			},
+		},
+	})
+}
+
+// TestBuildxBuilderSchemaForcesNew makes sure that every attribute replaces the builder,
+// because the resource has no update function.
+func TestBuildxBuilderSchemaForcesNew(t *testing.T) {
+	var check func(path string, attributes map[string]*schema.Schema)
+	check = func(path string, attributes map[string]*schema.Schema) {
+		for name, attribute := range attributes {
+			if !attribute.ForceNew && (attribute.Optional || attribute.Required) {
+				t.Errorf("attribute %s%s is not ForceNew", path, name)
+			}
+			if nested, ok := attribute.Elem.(*schema.Resource); ok {
+				check(path+name+".", nested.Schema)
+			}
+		}
+	}
+	check("", resourceDockerBuildxBuilder().Schema)
 }
 
 func TestProcessDriverOptions(t *testing.T) {
