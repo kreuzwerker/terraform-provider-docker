@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/docker/docker/pkg/stdcopy"
@@ -136,4 +138,71 @@ func TestDockerContainerSchema_changesAreApplied(t *testing.T) {
 			t.Errorf("expected a change of '%s' to force a new container", name)
 		}
 	}
+}
+
+func TestStopContainer(t *testing.T) {
+	ctx := context.Background()
+	const pausedError = `{"cause":"container state improper","message":"container ca57135ed024 is running or paused, refusing to clean up: container state improper","response":500}`
+
+	// newEngine returns an engine with a container which cannot be stopped while it is paused, like on Podman
+	newEngine := func(t *testing.T, paused bool, canResume bool) *fakeEngineAPI {
+		return newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/stop") && paused:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(pausedError))
+			case strings.HasSuffix(r.URL.Path, "/stop"):
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/unpause") && canResume:
+				paused = false
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/unpause"):
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"cannot resume"}`))
+			case strings.HasSuffix(r.URL.Path, "/json"):
+				if paused {
+					_, _ = w.Write([]byte(`{"Id":"ca57135ed024","State":{"Status":"paused","Running":true,"Paused":true}}`))
+				} else {
+					_, _ = w.Write([]byte(`{"Id":"ca57135ed024","State":{"Status":"running","Running":true,"Paused":false}}`))
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+	}
+
+	t.Run("Should stop a running container", func(t *testing.T) {
+		engine := newEngine(t, false, true)
+		_, dockerClient := engine.client(t)
+
+		if err := stopContainer(ctx, dockerClient, "ca57135ed024", 3); err != nil {
+			t.Fatalf("expected no error, got %s", err)
+		}
+		assertRequests(t, engine.recordedRequests(), "POST /v1.41/containers/ca57135ed024/stop?t=3")
+	})
+
+	t.Run("Should resume a paused container to stop it", func(t *testing.T) {
+		engine := newEngine(t, true, true)
+		_, dockerClient := engine.client(t)
+
+		if err := stopContainer(ctx, dockerClient, "ca57135ed024", 3); err != nil {
+			t.Fatalf("expected no error, got %s", err)
+		}
+		assertRequests(t, engine.recordedRequests(),
+			"POST /v1.41/containers/ca57135ed024/stop?t=3",
+			"GET /v1.41/containers/ca57135ed024/json",
+			"POST /v1.41/containers/ca57135ed024/unpause",
+			"POST /v1.41/containers/ca57135ed024/stop?t=3",
+		)
+	})
+
+	t.Run("Should report why a paused container was not stopped", func(t *testing.T) {
+		engine := newEngine(t, true, false)
+		_, dockerClient := engine.client(t)
+
+		err := stopContainer(ctx, dockerClient, "ca57135ed024", 3)
+		if err == nil || !strings.Contains(err.Error(), "refusing to clean up") || !strings.Contains(err.Error(), "the container is paused and could not be resumed") {
+			t.Fatalf("expected the error of the stop and of the resume, got %v", err)
+		}
+	})
 }
