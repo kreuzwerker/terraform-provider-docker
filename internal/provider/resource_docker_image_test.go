@@ -258,6 +258,42 @@ func TestAccDockerImage_legacyBuilderSecretsOnPodman(t *testing.T) {
 	})
 }
 
+// TestAccDockerImage_legacyBuilderUnsupportedOptionsOnPodman proves that the user gets a clear error
+// for the build options the build endpoint of Podman cannot read from the Docker client or ignores,
+// instead of the "failed to parse query parameter" answer of the engine or an image which was
+// built in another way than configured.
+func TestAccDockerImage_legacyBuilderUnsupportedOptionsOnPodman(t *testing.T) {
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+
+	steps := []resource.TestStep{}
+	for _, option := range []struct {
+		attribute string
+		config    string
+	}{
+		{"ulimit", "ulimit {\n      name = \"nofile\"\n      soft = 1024\n      hard = 2048\n    }"},
+		{"extra_hosts", `extra_hosts = ["registry.local:10.0.0.1"]`},
+		{"security_opt", `security_opt = ["seccomp=unconfined"]`},
+		{"remote_context", `remote_context = "https://github.com/kreuzwerker/terraform-provider-docker.git"`},
+		{`network_mode = "none"`, `network_mode = "none"`},
+	} {
+		steps = append(steps, resource.TestStep{
+			Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageLegacyBuilderUnsupported"), buildContext, option.config),
+			// Terraform may wrap the message
+			ExpectError: regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(fmt.Sprintf("'%s' is not supported by the legacy builder on Podman", option.attribute)), " ", `\s+`)),
+		})
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfNotPodman(t)
+		},
+		ProviderFactories: providerFactories,
+		Steps:             steps,
+	})
+}
+
 func TestAccDockerImage_private(t *testing.T) {
 	ctx := context.Background()
 	var i image.InspectResponse
