@@ -114,6 +114,25 @@ func TestAccDockerRegistryImageResource_withAuthConfig(t *testing.T) {
 	})
 }
 
+// TestAccDockerRegistryImageResource_withWrongAuthConfig proves that a push which the registry
+// refuses fails with the reason of the registry on every engine.
+func TestAccDockerRegistryImageResource_withWrongAuthConfig(t *testing.T) {
+	pushOptions := createPushImageOptions("127.0.0.1:15000/tftest-dockerregistryimage-wrongauth:1.0")
+	wd, _ := os.Getwd()
+	context := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_registry_image", "testBuildDockerRegistryImageWithAuthConfig"), pushOptions.Name, context, pushOptions.Registry, "testuser", "wrongpwd"),
+				ExpectError: regexp.MustCompile(`(?i)unauthorized|authentication\s+required`),
+			},
+		},
+	})
+}
+
 func testDockerRegistryImageNotInRegistry(pushOpts internalPushImageOptions) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		providerConfig := testAccProvider.Meta().(*ProviderConfig)
