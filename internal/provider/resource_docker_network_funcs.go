@@ -88,7 +88,14 @@ func resourceDockerNetworkCreate(ctx context.Context, d *schema.ResourceData, me
 
 	var diags diag.Diagnostics
 	if isPodman(ctx, meta) {
-		diags = append(diags, podmanNetworkCreateWarnings(d, retNetwork.Warning)...)
+		var ignoredOptions []string
+		if configuredOptions := d.Get("options").(map[string]interface{}); len(configuredOptions) > 0 {
+			// without the created network there is nothing to compare the options to
+			if created, err := client.NetworkInspect(ctx, retNetwork.ID, network.InspectOptions{}); err == nil {
+				ignoredOptions = podmanIgnoredNetworkOptions(configuredOptions, created.Driver, created.Options)
+			}
+		}
+		diags = append(diags, podmanNetworkCreateWarnings(d, ignoredOptions, retNetwork.Warning)...)
 	}
 
 	return append(diags, resourceDockerNetworkRead(ctx, d, meta)...)

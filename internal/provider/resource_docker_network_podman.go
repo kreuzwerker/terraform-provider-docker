@@ -18,6 +18,45 @@ var podmanNetworkOptionAliases = map[string]string{
 	"com.docker.network.driver.mtu": "mtu",
 }
 
+// podmanNetworkInterfaceOptions lists the driver options Podman turns into the interface of a network
+// instead of an option, together with the drivers it does that for. Podman does not report them back.
+var podmanNetworkInterfaceOptions = map[string][]string{
+	"com.docker.network.bridge.name": {"bridge"},
+	"parent":                         {"macvlan", "ipvlan"},
+}
+
+// podmanIgnoredNetworkOptions returns the configured driver options which Podman did not apply to the
+// created network. The Docker compatible API of Podman only knows a few options and drops the others.
+// It names at most one of them in the warning of its response, and none which does not fit the driver.
+func podmanIgnoredNetworkOptions(configured map[string]interface{}, driver string, reported map[string]string) []string {
+	ignored := make([]string, 0)
+
+	for key := range configured {
+		reportedKey := key
+		if alias, isAlias := podmanNetworkOptionAliases[key]; isAlias {
+			reportedKey = alias
+		}
+		if _, isReported := reported[reportedKey]; isReported {
+			continue
+		}
+
+		isInterfaceOption := false
+		for _, interfaceDriver := range podmanNetworkInterfaceOptions[key] {
+			if interfaceDriver == driver {
+				isInterfaceOption = true
+				break
+			}
+		}
+		if !isInterfaceOption {
+			ignored = append(ignored, key)
+		}
+	}
+
+	sort.Strings(ignored)
+
+	return ignored
+}
+
 // podmanNetworkOptions returns the driver options of a network on Podman in the spelling of
 // the configuration. Podman reports translated options with its own name (see podmanNetworkOptionAliases)
 // and does not report options it maps to other settings or does not know at all,
@@ -286,8 +325,12 @@ func podmanUnsupportedNetworkSetting(driver string, ingress bool) string {
 
 // podmanIgnoredNetworkSettings returns the configured settings of a network which Podman accepts
 // but silently ignores. They are kept in the state as configured, so they do not cause a diff.
-func podmanIgnoredNetworkSettings(d *schema.ResourceData) []string {
+func podmanIgnoredNetworkSettings(d *schema.ResourceData, ignoredOptions []string) []string {
 	ignored := make([]string, 0)
+
+	for _, option := range ignoredOptions {
+		ignored = append(ignored, fmt.Sprintf("options[%q]", option))
+	}
 
 	if d.Get("attachable").(bool) {
 		ignored = append(ignored, "attachable")
@@ -311,10 +354,16 @@ func podmanIgnoredNetworkSettings(d *schema.ResourceData) []string {
 }
 
 // podmanNetworkCreateWarnings returns the warnings for a network which was created on Podman.
-func podmanNetworkCreateWarnings(d *schema.ResourceData, createWarning string) diag.Diagnostics {
+// ignoredOptions are the driver options Podman did not apply, see podmanIgnoredNetworkOptions.
+func podmanNetworkCreateWarnings(d *schema.ResourceData, ignoredOptions []string, createWarning string) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	if ignored := podmanIgnoredNetworkSettings(d); len(ignored) > 0 {
+	// Podman only warns about one of the options it does not know, they are all part of the warning below
+	if len(ignoredOptions) > 0 && strings.Contains(createWarning, "is not a recognized option") {
+		createWarning = ""
+	}
+
+	if ignored := podmanIgnoredNetworkSettings(d, ignoredOptions); len(ignored) > 0 {
 		diags = append(diags, diag.Diagnostic{
 			Severity: diag.Warning,
 			Summary:  "Network settings are ignored by Podman",
