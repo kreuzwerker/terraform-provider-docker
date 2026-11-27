@@ -10,6 +10,8 @@ import (
 
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
@@ -68,6 +70,121 @@ func TestPodmanNetworkOptions(t *testing.T) {
 			actual := podmanNetworkOptions(tc.configured, tc.reported)
 			if !reflect.DeepEqual(actual, tc.expected) {
 				t.Fatalf("Expected options %#v, got %#v", tc.expected, actual)
+			}
+		})
+	}
+}
+
+func TestPodmanIgnoredNetworkOptions(t *testing.T) {
+	testCases := []struct {
+		name       string
+		configured map[string]interface{}
+		driver     string
+		reported   map[string]string
+		expected   []string
+	}{
+		{
+			name:     "Should return nothing if nothing is configured",
+			driver:   "bridge",
+			reported: map[string]string{},
+			expected: []string{},
+		},
+		{
+			name:       "Should not return options podman reports",
+			configured: map[string]interface{}{"com.docker.network.driver.mtu": "1400", "mode": "bridge"},
+			driver:     "macvlan",
+			reported:   map[string]string{"mtu": "1400", "mode": "bridge"},
+			expected:   []string{},
+		},
+		{
+			name:       "Should not return the interface options of the driver",
+			configured: map[string]interface{}{"com.docker.network.bridge.name": "br-test"},
+			driver:     "bridge",
+			reported:   map[string]string{},
+			expected:   []string{},
+		},
+		{
+			name:       "Should not return the parent of a macvlan network",
+			configured: map[string]interface{}{"parent": "eth0"},
+			driver:     "macvlan",
+			reported:   map[string]string{},
+			expected:   []string{},
+		},
+		{
+			name:       "Should return the interface options of another driver",
+			configured: map[string]interface{}{"com.docker.network.bridge.name": "br-test", "parent": "eth0", "mode": "bridge"},
+			driver:     "bridge",
+			reported:   map[string]string{},
+			expected:   []string{"mode", "parent"},
+		},
+		{
+			name:       "Should return every option podman does not know",
+			configured: map[string]interface{}{"mtu": "1400", "isolate": "strict", "vlan": "7", "com.docker.network.bridge.enable_icc": "false"},
+			driver:     "bridge",
+			reported:   map[string]string{"mtu": "1400"},
+			expected:   []string{"com.docker.network.bridge.enable_icc", "isolate", "vlan"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := podmanIgnoredNetworkOptions(tc.configured, tc.driver, tc.reported)
+			if !reflect.DeepEqual(actual, tc.expected) {
+				t.Fatalf("Expected ignored options %#v, got %#v", tc.expected, actual)
+			}
+		})
+	}
+}
+
+func TestPodmanNetworkCreateWarnings(t *testing.T) {
+	testCases := []struct {
+		name            string
+		config          map[string]interface{}
+		ignoredOptions  []string
+		createWarning   string
+		expectedDetails []string
+	}{
+		{
+			name:   "Should not warn about a network podman supports",
+			config: map[string]interface{}{"name": "foo", "options": map[string]interface{}{"mtu": "1400"}},
+		},
+		{
+			name:            "Should name every ignored option instead of the one podman warns about",
+			config:          map[string]interface{}{"name": "foo", "attachable": true, "options": map[string]interface{}{"isolate": "strict", "vlan": "7"}},
+			ignoredOptions:  []string{"isolate", "vlan"},
+			createWarning:   `"vlan: 7" is not a recognized option`,
+			expectedDetails: []string{`Podman does not support the following settings of the network 'foo' and ignores them: attachable, options["isolate"], options["vlan"]`},
+		},
+		{
+			name:            "Should keep other warnings of podman",
+			config:          map[string]interface{}{"name": "foo", "options": map[string]interface{}{"parent": "eth0"}},
+			ignoredOptions:  []string{"parent"},
+			createWarning:   "something else happened",
+			expectedDetails: []string{`Podman does not support the following settings of the network 'foo' and ignores them: options["parent"]`, "something else happened"},
+		},
+		{
+			name:            "Should keep the warning of podman if the ignored options are unknown",
+			config:          map[string]interface{}{"name": "foo", "options": map[string]interface{}{"vlan": "7"}},
+			createWarning:   `"vlan: 7" is not a recognized option`,
+			expectedDetails: []string{`"vlan: 7" is not a recognized option`},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, resourceDockerNetwork().Schema, tc.config)
+
+			diags := podmanNetworkCreateWarnings(d, tc.ignoredOptions, tc.createWarning)
+			if len(diags) != len(tc.expectedDetails) {
+				t.Fatalf("Expected %d warnings, got %#v", len(tc.expectedDetails), diags)
+			}
+			for i, expectedDetail := range tc.expectedDetails {
+				if diags[i].Severity != diag.Warning {
+					t.Fatalf("Expected a warning, got %#v", diags[i])
+				}
+				if diags[i].Detail != expectedDetail {
+					t.Fatalf("Expected the warning '%s', got '%s'", expectedDetail, diags[i].Detail)
+				}
 			}
 		})
 	}

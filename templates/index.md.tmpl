@@ -123,6 +123,8 @@ does not show a diff on Podman afterwards. Keep the following in mind:
 - **Default network**: the default network of Podman is called `podman`. The API also reports it as `bridge`, so `network_mode = "bridge"`
   keeps working, but the `network_data` of a container lists it with the name `podman`.
 - **Network settings**: Podman ignores `attachable`, `ipam_driver`, `ipam_options` and `aux_address` of `docker_network`.
+  Of the driver `options` it only knows the MTU (`com.docker.network.driver.mtu` or `mtu`), `com.docker.network.bridge.name` of a bridge network
+  and `parent` and `mode` of a macvlan or ipvlan network, and ignores the others.
   The provider reports a warning when the network is created and keeps the configured values in the state.
   Podman also generates a gateway, and with `ipv6 = true` a subnet, if none is configured. These are not shown as a diff.
 - **Container updates**: Podman before version 5 cannot update a running container. Changing `restart`, `max_retry_count`, `cpu_shares`, `cpu_set`,
