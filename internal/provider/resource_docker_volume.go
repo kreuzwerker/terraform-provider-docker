@@ -326,7 +326,7 @@ func resourceDockerVolumeRead(ctx context.Context, d *schema.ResourceData, meta 
 	d.Set("driver", volume.Driver)
 	driverOpts := volume.Options
 	if isPodman(ctx, meta) {
-		driverOpts = podmanVolumeDriverOpts(driverOpts)
+		driverOpts = podmanVolumeDriverOpts(d.Get("driver_opts").(map[string]interface{}), driverOpts)
 	}
 	d.Set("driver_opts", driverOpts)
 	d.Set("mountpoint", volume.Mountpoint)
@@ -465,12 +465,13 @@ func resourceDockerVolumeRemoveRefreshFunc(
 	}
 }
 
-// podmanVolumeDriverOpts removes the options Podman derives from the mount options in 'o' and
-// reports in addition to the configured ones, e.g. 'SIZE' for 'o = "size=10m"'.
-// As 'driver_opts' forces a new resource, they would replace the volume with every plan.
-func podmanVolumeDriverOpts(reported map[string]string) map[string]string {
-	mountOptions, ok := reported["o"]
-	if !ok {
+// podmanVolumeDriverOpts returns the driver options of a volume on Podman as they were configured.
+// Podman derives further options from the mount options in 'o' and reports them in addition to the
+// configured ones, e.g. 'SIZE' for 'o = "size=10m"'. The mount option 'noquota' is even taken out of 'o'
+// and only reported as the option 'NOQUOTA'. As 'driver_opts' forces a new resource, both would replace
+// the volume with every plan.
+func podmanVolumeDriverOpts(configured map[string]interface{}, reported map[string]string) map[string]string {
+	if len(reported) == 0 {
 		return reported
 	}
 
@@ -479,20 +480,62 @@ func podmanVolumeDriverOpts(reported map[string]string) map[string]string {
 		driverOpts[key] = value
 	}
 
-	for _, mountOption := range strings.Split(mountOptions, ",") {
+	// an option which is configured with the name Podman derives is not a derived one
+	isConfigured := func(key string) bool {
+		_, ok := configured[key]
+		return ok
+	}
+
+	mountOptions := make([]string, 0)
+	if value, ok := driverOpts["o"]; ok && value != "" {
+		mountOptions = strings.Split(value, ",")
+	}
+
+	hasNoQuota := false
+	for _, mountOption := range mountOptions {
 		name, value, hasValue := strings.Cut(mountOption, "=")
 		derivedKey := strings.ToUpper(name)
 		switch strings.ToLower(name) {
 		case "size", "inodes", "uid", "gid":
-			if hasValue && driverOpts[derivedKey] == value {
+			if hasValue && driverOpts[derivedKey] == value && !isConfigured(derivedKey) {
 				delete(driverOpts, derivedKey)
 			}
 		case "noquota":
-			if driverOpts[derivedKey] == "true" {
-				delete(driverOpts, derivedKey)
-			}
+			hasNoQuota = true
 		}
 	}
 
+	if driverOpts["NOQUOTA"] == "true" && !isConfigured("NOQUOTA") {
+		delete(driverOpts, "NOQUOTA")
+		if !hasNoQuota {
+			mountOptions = append(mountOptions, "noquota")
+			driverOpts["o"] = strings.Join(mountOptions, ",")
+		}
+	}
+
+	// Podman reports the remaining mount options in the configured order, only the position of 'noquota' is lost
+	if configuredMountOptions, ok := configured["o"].(string); ok && sameMountOptions(configuredMountOptions, driverOpts["o"]) {
+		driverOpts["o"] = configuredMountOptions
+	}
+
 	return driverOpts
+}
+
+// sameMountOptions returns true if both comma separated lists hold the same mount options, in any order.
+func sameMountOptions(a, b string) bool {
+	optionsA := strings.Split(a, ",")
+	optionsB := strings.Split(b, ",")
+	if len(optionsA) != len(optionsB) {
+		return false
+	}
+
+	sort.Strings(optionsA)
+	sort.Strings(optionsB)
+	for i := range optionsA {
+		if optionsA[i] != optionsB[i] {
+			return false
+		}
+	}
+
+	return true
 }
