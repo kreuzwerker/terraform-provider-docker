@@ -1144,7 +1144,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 		}
 
 		log.Printf("[INFO] Stopping Container '%s' with timeout %v", d.Id(), timeout)
-		if err := client.ContainerStop(ctx, d.Id(), *&container.StopOptions{Timeout: &timeout}); err != nil { //nolint
+		if err := stopContainer(ctx, client, d.Id(), timeout); err != nil {
 			if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container") {
 				return diag.Errorf("Error stopping container %s: %s", d.Id(), err)
 			}
@@ -1182,6 +1182,28 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 	d.SetId("")
 	return nil
+}
+
+// stopContainer stops a container. Podman refuses to stop a paused container, which Docker
+// stops like a running one, so a paused container is resumed and then stopped.
+func stopContainer(ctx context.Context, client *client.Client, containerID string, timeout int) error {
+	stopOptions := container.StopOptions{Timeout: &timeout}
+	err := client.ContainerStop(ctx, containerID, stopOptions)
+	if err == nil || errdefs.IsNotFound(err) {
+		return err
+	}
+
+	inspected, inspectErr := client.ContainerInspect(ctx, containerID)
+	if inspectErr != nil || inspected.ContainerJSONBase == nil || inspected.State == nil || !inspected.State.Paused { //nolint:staticcheck
+		return err
+	}
+
+	log.Printf("[INFO] Container '%s' is paused, resuming it to stop it", containerID)
+	if unpauseErr := client.ContainerUnpause(ctx, containerID); unpauseErr != nil {
+		return fmt.Errorf("%w (the container is paused and could not be resumed: %s)", err, unpauseErr)
+	}
+
+	return client.ContainerStop(ctx, containerID, stopOptions)
 }
 
 func fetchDockerContainer(ctx context.Context, ID string, client *client.Client) (*container.Summary, error) {
