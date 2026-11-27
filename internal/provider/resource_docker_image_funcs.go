@@ -700,7 +700,9 @@ func decodeBuildMessages(response dockerBuildTypes.ImageBuildResponse) (string, 
 		}
 
 		if err := m.Display(buf, false); err != nil {
-			return "", err
+			// Display returns the error of the message. The output of the build
+			// so far tells why the build failed, so it is kept for the caller.
+			return buf.String(), err
 		}
 
 		if m.Error != nil {

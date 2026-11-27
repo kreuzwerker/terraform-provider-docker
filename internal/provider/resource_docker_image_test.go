@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -292,6 +293,36 @@ func TestAccDockerImage_legacyBuilderUnsupportedOptionsOnPodman(t *testing.T) {
 		ProviderFactories: providerFactories,
 		Steps:             steps,
 	})
+}
+
+func TestDecodeBuildMessages_keepsOutputOfFailedBuild(t *testing.T) {
+	body := `{"stream":"STEP 1/2: FROM busybox\n"}
+{"stream":"STEP 2/2: RUN exit 3\n"}
+{"stream":"error running container: the requested cgroup controller is not available\n"}
+{"errorDetail":{"message":"building at STEP \"RUN exit 3\": exit status 3"},"error":"building at STEP \"RUN exit 3\": exit status 3"}
+`
+	output, err := decodeBuildMessages(dockerBuildTypes.ImageBuildResponse{Body: io.NopCloser(strings.NewReader(body))})
+	if err == nil || !strings.Contains(err.Error(), `building at STEP "RUN exit 3": exit status 3`) {
+		t.Fatalf("expected the error of the build, got: %v", err)
+	}
+	for _, line := range []string{"STEP 2/2: RUN exit 3", "the requested cgroup controller is not available"} {
+		if !strings.Contains(output, line) {
+			t.Fatalf("expected the build output to contain '%s', got: %s", line, output)
+		}
+	}
+}
+
+func TestDecodeBuildMessages_successfulBuild(t *testing.T) {
+	body := `{"stream":"STEP 1/1: FROM busybox\n"}
+{"stream":"Successfully built 0123456789ab\n"}
+`
+	output, err := decodeBuildMessages(dockerBuildTypes.ImageBuildResponse{Body: io.NopCloser(strings.NewReader(body))})
+	if err != nil {
+		t.Fatalf("expected no error, got: %s", err)
+	}
+	if !strings.Contains(output, "Successfully built 0123456789ab") {
+		t.Fatalf("expected the build output, got: %s", output)
+	}
 }
 
 func TestAccDockerImage_private(t *testing.T) {
