@@ -103,3 +103,37 @@ func TestResolveUploadID(t *testing.T) {
 		t.Fatal("expected an error for an unknown group")
 	}
 }
+
+// TestDockerContainerSchema_changesAreApplied checks that the change of an attribute is never
+// planned as an update which does nothing: an attribute either forces a new container, is sent to the
+// engine when the container is updated or only steers the provider.
+func TestDockerContainerSchema_changesAreApplied(t *testing.T) {
+	appliedByUpdate := map[string]struct{}{}
+	for _, attribute := range containerUpdatableAttributes {
+		appliedByUpdate[attribute] = struct{}{}
+	}
+	// attributes which are not a setting of the container but tell the provider how to handle it
+	providerOnly := map[string]struct{}{
+		"attach": {}, "logs": {}, "must_run": {}, "start": {}, "wait": {}, "wait_timeout": {},
+		"destroy_grace_seconds": {}, "remove_volumes": {}, "container_read_refresh_timeout_milliseconds": {},
+	}
+
+	for name, attribute := range resourceDockerContainer().Schema {
+		if attribute.ForceNew || (attribute.Computed && !attribute.Optional) {
+			continue
+		}
+		if _, ok := appliedByUpdate[name]; ok {
+			continue
+		}
+		if _, ok := providerOnly[name]; ok {
+			continue
+		}
+		t.Errorf("a change of '%s' is planned as an update in place, but the update of a container does not apply it", name)
+	}
+
+	for _, name := range []string{"rm", "init", "cpu_period", "cpu_quota", "tmpfs"} {
+		if !resourceDockerContainer().Schema[name].ForceNew {
+			t.Errorf("expected a change of '%s' to force a new container", name)
+		}
+	}
+}
