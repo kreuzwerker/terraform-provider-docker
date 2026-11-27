@@ -60,6 +60,7 @@ func resourceDockerContainer() *schema.Resource {
 				Description: "If `true`, then the container will be automatically removed when it exits. Defaults to `false`.",
 				Default:     false,
 				Optional:    true,
+				ForceNew:    true,
 			},
 
 			"read_only": {
@@ -484,6 +485,7 @@ func resourceDockerContainer() *schema.Resource {
 				Type:        schema.TypeMap,
 				Description: "A map of container directories which should be replaced by `tmpfs mounts`, and their corresponding mount options.",
 				Optional:    true,
+				ForceNew:    true,
 			},
 			"ports": {
 				Type:        schema.TypeList,
@@ -1158,6 +1160,7 @@ func resourceDockerContainer() *schema.Resource {
 				Description: "Configured whether an init process should be injected for this container. If unset this will default to the `dockerd` defaults.",
 				Optional:    true,
 				Computed:    true,
+				ForceNew:    true,
 			},
 			"tty": {
 				Type:        schema.TypeBool,
@@ -1196,12 +1199,14 @@ func resourceDockerContainer() *schema.Resource {
 				Type:             schema.TypeInt,
 				Description:      "Specify the CPU CFS scheduler period (in microseconds), which is used alongside `cpu-quota`. Is ignored if `cpus` is set.",
 				Optional:         true,
+				ForceNew:         true,
 				ValidateDiagFunc: validateIntegerGeqThan(0),
 			},
 			"cpu_quota": {
 				Type:             schema.TypeInt,
 				Description:      "Impose a CPU CFS quota on the container (in microseconds). The number of microseconds per `cpu-period` that the container is limited to before throttled. Is ignored if `cpus` is set.",
 				Optional:         true,
+				ForceNew:         true,
 				ValidateDiagFunc: validateIntegerGeqThan(0),
 			},
 			"cgroupns_mode": {
