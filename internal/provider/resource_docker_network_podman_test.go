@@ -331,9 +331,10 @@ func TestResourceDockerNetworkCustomizeDiff(t *testing.T) {
 
 func TestPodmanVolumeDriverOpts(t *testing.T) {
 	testCases := []struct {
-		name     string
-		reported map[string]string
-		expected map[string]string
+		name       string
+		configured map[string]interface{}
+		reported   map[string]string
+		expected   map[string]string
 	}{
 		{
 			name: "Should return nil options",
@@ -344,20 +345,62 @@ func TestPodmanVolumeDriverOpts(t *testing.T) {
 			expected: map[string]string{"type": "btrfs", "device": "/dev/sda2"},
 		},
 		{
-			name:     "Should remove the options podman derives from the mount options",
-			reported: map[string]string{"type": "tmpfs", "device": "tmpfs", "o": "size=10m,uid=1000,gid=1001,noquota,nodev", "SIZE": "10m", "UID": "1000", "GID": "1001", "NOQUOTA": "true"},
-			expected: map[string]string{"type": "tmpfs", "device": "tmpfs", "o": "size=10m,uid=1000,gid=1001,noquota,nodev"},
+			name:       "Should remove the options podman derives from the mount options",
+			configured: map[string]interface{}{"type": "tmpfs", "device": "tmpfs", "o": "size=10m,uid=1000,gid=1001,nodev"},
+			reported:   map[string]string{"type": "tmpfs", "device": "tmpfs", "o": "size=10m,uid=1000,gid=1001,nodev", "SIZE": "10m", "UID": "1000", "GID": "1001"},
+			expected:   map[string]string{"type": "tmpfs", "device": "tmpfs", "o": "size=10m,uid=1000,gid=1001,nodev"},
 		},
 		{
-			name:     "Should keep upper case options which are not derived from the mount options",
-			reported: map[string]string{"o": "size=10m,nodev", "SIZE": "20m", "UID": "1000"},
-			expected: map[string]string{"o": "size=10m,nodev", "SIZE": "20m", "UID": "1000"},
+			name:     "Should remove the derived options if nothing is configured",
+			reported: map[string]string{"o": "uid=1000", "UID": "1000"},
+			expected: map[string]string{"o": "uid=1000"},
+		},
+		{
+			name:       "Should keep upper case options which are not derived from the mount options",
+			configured: map[string]interface{}{"o": "size=10m,nodev"},
+			reported:   map[string]string{"o": "size=10m,nodev", "SIZE": "20m", "UID": "1000"},
+			expected:   map[string]string{"o": "size=10m,nodev", "SIZE": "20m", "UID": "1000"},
+		},
+		{
+			name:       "Should restore noquota as the only mount option",
+			configured: map[string]interface{}{"o": "noquota"},
+			reported:   map[string]string{"NOQUOTA": "true"},
+			expected:   map[string]string{"o": "noquota"},
+		},
+		{
+			name:       "Should restore noquota at the configured position of the mount options",
+			configured: map[string]interface{}{"o": "noquota,uid=1000,nodev"},
+			reported:   map[string]string{"o": "uid=1000,nodev", "UID": "1000", "NOQUOTA": "true"},
+			expected:   map[string]string{"o": "noquota,uid=1000,nodev"},
+		},
+		{
+			name:     "Should restore noquota at the end of the mount options if nothing is configured",
+			reported: map[string]string{"o": "uid=1000", "UID": "1000", "NOQUOTA": "true"},
+			expected: map[string]string{"o": "uid=1000,noquota"},
+		},
+		{
+			name:       "Should not add noquota to the mount options twice",
+			configured: map[string]interface{}{"o": "uid=1000,noquota"},
+			reported:   map[string]string{"o": "uid=1000,noquota", "UID": "1000", "NOQUOTA": "true"},
+			expected:   map[string]string{"o": "uid=1000,noquota"},
+		},
+		{
+			name:       "Should report changed mount options",
+			configured: map[string]interface{}{"o": "uid=1000,noquota"},
+			reported:   map[string]string{"o": "uid=1001", "UID": "1001"},
+			expected:   map[string]string{"o": "uid=1001"},
+		},
+		{
+			name:       "Should keep derived options which are configured as such",
+			configured: map[string]interface{}{"NOQUOTA": "true", "UID": "1000", "o": "uid=1000"},
+			reported:   map[string]string{"NOQUOTA": "true", "UID": "1000", "o": "uid=1000"},
+			expected:   map[string]string{"NOQUOTA": "true", "UID": "1000", "o": "uid=1000"},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := podmanVolumeDriverOpts(tc.reported)
+			actual := podmanVolumeDriverOpts(tc.configured, tc.reported)
 			if !reflect.DeepEqual(actual, tc.expected) {
 				t.Fatalf("Expected driver options %#v, got %#v", tc.expected, actual)
 			}
