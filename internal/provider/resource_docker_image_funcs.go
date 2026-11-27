@@ -463,8 +463,8 @@ func legacyBuildDockerImage(ctx context.Context, rawBuild map[string]interface{}
 	if engineIsPodman {
 		// The build endpoint of Podman is served by Buildah. There is no BuildKit in the engine,
 		// so there is no session to attach to and nothing which could provide the secrets.
-		if secrets, ok := rawBuild["secrets"].([]interface{}); ok && len(secrets) > 0 {
-			return fmt.Errorf("build secrets are not supported by the legacy builder on Podman. Remove 'use_legacy_builder' and do not set DOCKER_BUILDKIT=0 to build the image with buildx")
+		if err := podmanLegacyBuildUnsupportedError(rawBuild); err != nil {
+			return err
 		}
 		log.Printf("[DEBUG] Podman detected, building without a BuildKit session")
 		buildOptions.Version = dockerBuildTypes.BuilderV1
