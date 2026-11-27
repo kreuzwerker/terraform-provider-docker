@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -84,6 +85,57 @@ func TestProviderSetToRegistryAuth_StripsRepositoryPathFromServerAddress(t *test
 
 	if authConfig.Username != "AWS" {
 		t.Fatalf("want username AWS, got %s", authConfig.Username)
+	}
+}
+
+func TestFrameworkRegistryAuthList(t *testing.T) {
+	t.Setenv("DOCKER_REGISTRY_USER", "env-user")
+	t.Setenv("DOCKER_REGISTRY_PASS", "env-password")
+	t.Setenv("DOCKER_CONFIG", "")
+
+	authList := frameworkRegistryAuthList([]frameworkRegistryAuthModel{
+		{
+			Address:  types.StringValue("registry.example.com:5000"),
+			Username: types.StringValue("user"),
+			Password: types.StringValue("password"),
+		},
+		{
+			Address: types.StringValue("https://env.example.com"),
+		},
+		{
+			Address:           types.StringValue("content.example.com"),
+			Username:          types.StringValue(""),
+			ConfigFileContent: types.StringValue(`{"auths":{"content.example.com":{"auth":"Y29udGVudC11c2VyOmNvbnRlbnQtcGFzc3dvcmQ="}}}`),
+		},
+		{
+			Address:      types.StringValue("open.example.com"),
+			Username:     types.StringValue(""),
+			AuthDisabled: types.BoolValue(true),
+		},
+	})
+
+	if configFile := authList[0].(map[string]interface{})["config_file"]; configFile != "~/.docker/config.json" {
+		t.Fatalf("want the default config file, got %s", configFile)
+	}
+
+	authConfigs, err := registryAuthListToAuthConfigs(authList)
+	if err != nil {
+		t.Fatalf("unexpected registryAuthListToAuthConfigs error: %s", err)
+	}
+
+	for registryHostname, expected := range map[string][2]string{
+		"registry.example.com:5000": {"user", "password"},
+		"env.example.com":           {"env-user", "env-password"},
+		"content.example.com":       {"content-user", "content-password"},
+		"open.example.com":          {"username", "password"},
+	} {
+		authConfig, ok := authConfigs.Configs[registryHostname]
+		if !ok {
+			t.Fatalf("expected an auth config for %s, got %#v", registryHostname, authConfigs.Configs)
+		}
+		if authConfig.Username != expected[0] || authConfig.Password != expected[1] {
+			t.Fatalf("want credentials %v for %s, got %s / %s", expected, registryHostname, authConfig.Username, authConfig.Password)
+		}
 	}
 }
 
