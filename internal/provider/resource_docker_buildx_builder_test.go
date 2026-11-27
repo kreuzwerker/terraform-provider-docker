@@ -8,6 +8,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	pkgerrors "github.com/pkg/errors"
 )
 
 func TestAccDockerBuildxBuilder_DockerContainerDriver(t *testing.T) {
@@ -133,6 +134,24 @@ func TestBuildxBuilderSchemaForcesNew(t *testing.T) {
 		}
 	}
 	check("", resourceDockerBuildxBuilder().Schema)
+}
+
+func TestIsBuilderNotFoundError(t *testing.T) {
+	// the error of buildx (store/storeutil) for a builder which does not exist
+	notFound := pkgerrors.Errorf("no builder %q found", "foo")
+
+	if !isBuilderNotFoundError(notFound, "foo") {
+		t.Fatalf("expected '%s' to be a not found error of builder foo", notFound)
+	}
+	if isBuilderNotFoundError(notFound, "bar") {
+		t.Fatalf("expected '%s' not to be a not found error of builder bar", notFound)
+	}
+	if isBuilderNotFoundError(fmt.Errorf("failed to lock the store"), "foo") {
+		t.Fatal("expected another error not to be a not found error")
+	}
+	if isBuilderNotFoundError(nil, "foo") {
+		t.Fatal("expected no error not to be a not found error")
+	}
 }
 
 func TestProcessDriverOptions(t *testing.T) {

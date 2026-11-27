@@ -570,7 +570,7 @@ func resourceDockerBuildxBuilderRead(ctx context.Context, d *schema.ResourceData
 	)
 	if err != nil {
 		log.Printf("[DEBUG] Failed to read Buildx builder %s: %v", name, err)
-		if strings.Contains(err.Error(), fmt.Sprintf("no builder \"%s\" found", name)) {
+		if isBuilderNotFoundError(err, name) {
 			log.Printf("[DEBUG] Buildx builder %s not found, removing from state", name)
 			d.SetId("")
 			return nil
@@ -651,9 +651,20 @@ func resourceDockerBuildxBuilderDelete(ctx context.Context, d *schema.ResourceDa
 	}(name)
 
 	if err := eg.Wait(); err != nil {
-		return diag.Errorf("failed to remove one or more builders")
+		// The builder may be gone already, e.g. because another resource appended a node to
+		// it ('append = true') and was destroyed first, which removes the whole builder.
+		if isBuilderNotFoundError(err, name) {
+			log.Printf("[DEBUG] Buildx builder %s not found, nothing to remove", name)
+			return nil
+		}
+		return diag.Errorf("failed to remove one or more builders: %s", err)
 	}
 	return nil
+}
+
+// isBuilderNotFoundError returns true if the error of buildx says that the builder does not exist.
+func isBuilderNotFoundError(err error, name string) bool {
+	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("no builder \"%s\" found", name))
 }
 
 func rm(ctx context.Context, nodes []builder.Node, in rmOptions) (err error) {
