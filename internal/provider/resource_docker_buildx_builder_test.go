@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
@@ -50,4 +52,31 @@ func TestAccDockerBuildxBuilder_OutOfBandDeletion(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestProcessDriverOptions(t *testing.T) {
+	options := processDriverOptions(map[string]interface{}{
+		"image":          "moby/buildkit:v0.22.0",
+		"memory_swap":    "2g",
+		"cgroup_parent":  "",
+		"default_load":   true,
+		"restart_policy": "always",
+		"env": map[string]interface{}{
+			"HTTP_PROXY": "http://proxy:3128",
+			"no_proxy":   "localhost",
+		},
+	})
+	sort.Strings(options)
+
+	expected := []string{
+		"default-load=true",
+		"env.HTTP_PROXY=http://proxy:3128",
+		"env.no_proxy=localhost",
+		"image=moby/buildkit:v0.22.0",
+		"memory-swap=2g",
+		"restart-policy=always",
+	}
+	if !reflect.DeepEqual(options, expected) {
+		t.Fatalf("expected driver options %#v, got %#v", expected, options)
+	}
 }

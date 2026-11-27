@@ -512,9 +512,12 @@ func processDriverOptions(driverOptionsMap map[string]interface{}) []string {
 		} else if boolValue, ok := value.(bool); ok && boolValue {
 			resultStringList = append(resultStringList, fmt.Sprintf("%s=true", key))
 		}
-		// handle TypeMap values
+		// handle TypeMap values: buildx expects the entries of a map as '<option>.<key>=<value>',
+		// e.g. 'env.HTTP_PROXY=http://proxy:3128'. The keys of the map are kept as they are.
 		if strMap, ok := value.(map[string]interface{}); ok {
-			resultStringList = append(resultStringList, processDriverOptions(strMap)...)
+			for mapKey, mapValue := range strMap {
+				resultStringList = append(resultStringList, fmt.Sprintf("%s.%s=%v", key, mapKey, mapValue))
+			}
 		}
 	}
 	return resultStringList
