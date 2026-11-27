@@ -90,6 +90,7 @@ func podmanIPAMConfigs(configured, reported []network.IPAMConfig) []network.IPAM
 	ipamConfigs := make([]network.IPAMConfig, len(reported))
 	for i, reportedConfig := range reported {
 		ipamConfigs[i] = reportedConfig
+		ipamConfigs[i].Gateway = podmanNetworkGateway(reportedConfig.Gateway)
 
 		for _, configuredConfig := range configured {
 			if !subnetsEqual(configuredConfig.Subnet, reportedConfig.Subnet) {
@@ -106,6 +107,16 @@ func podmanIPAMConfigs(configured, reported []network.IPAMConfig) []network.IPAM
 	}
 
 	return ipamConfigs
+}
+
+// podmanNetworkGateway returns the gateway Podman reports for a subnet. A subnet without a gateway,
+// e.g. of an internal network of the CNI backend, is reported with the gateway '<nil>'.
+func podmanNetworkGateway(reported string) string {
+	if reported == "<nil>" {
+		return ""
+	}
+
+	return reported
 }
 
 // podmanIPAMConfigsEquivalent returns true if the configured IPAM configuration describes the one in

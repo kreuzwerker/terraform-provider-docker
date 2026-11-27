@@ -133,6 +133,13 @@ func TestPodmanIPAMConfigs(t *testing.T) {
 	if actual := podmanIPAMConfigs(nil, reported); !reflect.DeepEqual(actual, reported) {
 		t.Fatalf("Expected the reported IPAM configs %#v if nothing is configured, got %#v", reported, actual)
 	}
+
+	// a subnet without a gateway, e.g. of an internal network of the CNI backend
+	withoutGateway := []network.IPAMConfig{{Subnet: "10.0.1.0/24", Gateway: "<nil>"}}
+	expectedWithoutGateway := []network.IPAMConfig{{Subnet: "10.0.1.0/24"}}
+	if actual := podmanIPAMConfigs([]network.IPAMConfig{{Subnet: "10.0.1.0/24"}}, withoutGateway); !reflect.DeepEqual(actual, expectedWithoutGateway) {
+		t.Fatalf("Expected the IPAM configs %#v for a subnet without a gateway, got %#v", expectedWithoutGateway, actual)
+	}
 }
 
 func TestPodmanIPAMConfigsEquivalent(t *testing.T) {
