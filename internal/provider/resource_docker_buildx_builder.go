@@ -25,7 +25,7 @@ import (
 
 // resourceDockerBuildxBuilder defines the buildx_builder resource schema
 func resourceDockerBuildxBuilder() *schema.Resource {
-	return &schema.Resource{
+	builder := &schema.Resource{
 		CreateContext: resourceDockerBuildxBuilderCreate,
 		ReadContext:   resourceDockerBuildxBuilderRead,
 		DeleteContext: resourceDockerBuildxBuilderDelete,
@@ -393,6 +393,26 @@ func resourceDockerBuildxBuilder() *schema.Resource {
 		},
 	}
 
+	// A builder cannot be updated. ForceNew of a block does not cover a change of one of
+	// its attributes, which would be planned as an update the resource does not support.
+	for _, driverBlock := range []string{"kubernetes", "docker_container", "remote"} {
+		forceNewNestedAttributes(builder.Schema[driverBlock])
+	}
+
+	return builder
+}
+
+// forceNewNestedAttributes marks all attributes of a block, and of the blocks nested in it, as ForceNew.
+func forceNewNestedAttributes(block *schema.Schema) {
+	nested, ok := block.Elem.(*schema.Resource)
+	if !ok {
+		return
+	}
+
+	for _, attribute := range nested.Schema {
+		attribute.ForceNew = true
+		forceNewNestedAttributes(attribute)
+	}
 }
 
 // resourceDockerBuildxBuilderCreate handles the creation of a Buildx builder
