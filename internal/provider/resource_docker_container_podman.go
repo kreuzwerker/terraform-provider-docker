@@ -67,8 +67,8 @@ func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client)
 // podmanContainerForState returns the container as Docker would report it, for the settings the
 // Docker-compatible API of Podman reports differently although they are as configured:
 //
-//   - 'domainname', 'log_opts', 'sysctls', 'storage_opts', 'device_cgroup_rules', 'userns_mode'
-//     and the permissions of 'devices' are not reported at all
+//   - 'domainname', 'log_opts', 'sysctls', 'storage_opts', 'device_cgroup_rules', 'device_requests',
+//     'userns_mode' and the permissions of 'devices' are not reported at all
 //   - 'runtime' is always reported as 'oci'
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
@@ -107,6 +107,10 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 	}
 	if deviceCgroupRules := d.Get("device_cgroup_rules").(*schema.Set); deviceCgroupRules.Len() > 0 && len(hostConfig.DeviceCgroupRules) == 0 {
 		hostConfig.DeviceCgroupRules = stringSetToStringSlice(deviceCgroupRules)
+	}
+	// the device requests are not reported at all, although Podman applies them
+	if deviceRequests := d.Get("device_requests").(*schema.Set); deviceRequests.Len() > 0 && len(hostConfig.DeviceRequests) == 0 {
+		hostConfig.DeviceRequests = deviceRequestsSetToDockerRequests(deviceRequests)
 	}
 	if hostConfig.UsernsMode == "" {
 		hostConfig.UsernsMode = container.UsernsMode(d.Get("userns_mode").(string))

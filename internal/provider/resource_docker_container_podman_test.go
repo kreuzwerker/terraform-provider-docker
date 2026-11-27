@@ -662,3 +662,36 @@ func TestResourceDockerContainerCustomizeDiff(t *testing.T) {
 		})
 	}
 }
+
+func TestPodmanContainerForState_deviceRequests(t *testing.T) {
+	configured := map[string]interface{}{
+		"device_requests": []interface{}{
+			map[string]interface{}{
+				"driver":     "cdi",
+				"device_ids": []interface{}{"vendor.com/device=one"},
+				"options":    map[string]interface{}{"key": "value"},
+			},
+		},
+	}
+	expected := []container.DeviceRequest{
+		{Driver: "cdi", DeviceIDs: []string{"vendor.com/device=one"}, Capabilities: [][]string{{}}, Options: map[string]string{"key": "value"}},
+	}
+
+	// Podman does not report the device requests of a container
+	c := podmanContainerForState(testContainerResourceData(t, configured), podmanDefaultContainer(), podmanContainerLookups{})
+	if !reflect.DeepEqual(c.HostConfig.DeviceRequests, expected) {
+		t.Fatalf("expected the configured device requests %#v, got %#v", expected, c.HostConfig.DeviceRequests)
+	}
+
+	reported := podmanDefaultContainer()
+	reported.HostConfig.DeviceRequests = []container.DeviceRequest{{Driver: "cdi", DeviceIDs: []string{"vendor.com/device=two"}}} //nolint:staticcheck
+	c = podmanContainerForState(testContainerResourceData(t, configured), reported, podmanContainerLookups{})
+	if !reflect.DeepEqual(c.HostConfig.DeviceRequests, reported.HostConfig.DeviceRequests) {
+		t.Fatalf("expected the reported device requests, got %#v", c.HostConfig.DeviceRequests)
+	}
+
+	c = podmanContainerForState(testContainerResourceData(t, map[string]interface{}{}), podmanDefaultContainer(), podmanContainerLookups{})
+	if len(c.HostConfig.DeviceRequests) != 0 {
+		t.Fatalf("expected no device requests for a container without any, got %#v", c.HostConfig.DeviceRequests)
+	}
+}
