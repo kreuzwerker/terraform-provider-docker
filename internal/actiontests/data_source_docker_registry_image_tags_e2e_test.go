@@ -37,6 +37,38 @@ data "docker_registry_image_tags" "foo" {
 	})
 }
 
+// TestAccDockerRegistryImageTags_privateRegistry reads the tags of a repository in the private
+// registry of the acceptance tests ('make testacc_setup') with the credentials of the
+// 'registry_auth' block of the provider.
+func TestAccDockerRegistryImageTags_privateRegistry(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6RegistryProviderFactories(),
+		Steps: []resource.TestStep{
+			{
+				Config: `
+provider "docker" {
+  registry_auth {
+    address  = "127.0.0.1:15000"
+    username = "testuser"
+    password = "testpwd"
+  }
+}
+
+data "docker_registry_image_tags" "foo" {
+  name                 = "127.0.0.1:15000/tftest-service"
+  insecure_skip_verify = true
+}
+`,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("data.docker_registry_image_tags.foo", "id", "127.0.0.1:15000/tftest-service"),
+					testCheckDockerRegistryImageTagsContains("data.docker_registry_image_tags.foo", "v1"),
+					testCheckDockerRegistryImageTagsContains("data.docker_registry_image_tags.foo", "latest"),
+				),
+			},
+		},
+	})
+}
+
 func protoV6RegistryProviderFactories() map[string]func() (tfprotov6.ProviderServer, error) {
 	return map[string]func() (tfprotov6.ProviderServer, error){
 		"docker": func() (tfprotov6.ProviderServer, error) {
