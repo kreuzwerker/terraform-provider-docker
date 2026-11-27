@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"reflect"
 	"sort"
@@ -799,5 +800,64 @@ func TestResourceDockerContainerCustomizeDiff_unsupportedOnPodman(t *testing.T) 
 				t.Fatalf("expected the plan to fail with %q, got %v", test.wantError, err)
 			}
 		})
+	}
+}
+
+// TestResourceDockerContainerCustomizeDiff_throttleDevices checks that the change of a block of the
+// device limits replaces the container on a Podman without the update endpoint: the number of blocks
+// stays the same, so only the attributes of the block show the change.
+func TestResourceDockerContainerCustomizeDiff_throttleDevices(t *testing.T) {
+	ctx := context.Background()
+	containerResource := resourceDockerContainer()
+
+	for _, attribute := range []string{"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops"} {
+		throttleDevice := func(rate int) map[string]interface{} {
+			return map[string]interface{}{"path": "/dev/vda", "rate": rate}
+		}
+		hashThrottleDevice := schema.HashResource(containerResource.Schema[attribute].Elem.(*schema.Resource))
+		hash := hashThrottleDevice(throttleDevice(1048576))
+		state := &terraform.InstanceState{
+			ID: "ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641",
+			Attributes: map[string]string{
+				"id":             "ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641",
+				"name":           "tf-test",
+				"image":          "busybox:1.35.0",
+				"restart":        "no",
+				"network_mode":   "bridge",
+				attribute + ".#": "1",
+				fmt.Sprintf("%s.%d.path", attribute, hash): "/dev/vda",
+				fmt.Sprintf("%s.%d.rate", attribute, hash): "1048576",
+			},
+		}
+
+		tests := []struct {
+			name            string
+			meta            func(t *testing.T) *ProviderConfig
+			rate            int
+			wantReplacement bool
+		}{
+			{name: "Podman without the update endpoint", meta: func(t *testing.T) *ProviderConfig { return newFakePodmanEngine(t).providerConfig(false) }, rate: 2097152, wantReplacement: true},
+			{name: "Podman without the update endpoint, nothing to update", meta: func(t *testing.T) *ProviderConfig { return newFakePodmanEngine(t).providerConfig(false) }, rate: 1048576},
+			{name: "Docker", meta: func(t *testing.T) *ProviderConfig { return newFakeDockerEngine(t).providerConfig(false) }, rate: 2097152},
+		}
+
+		for _, test := range tests {
+			t.Run(attribute+"/"+test.name, func(t *testing.T) {
+				config := terraform.NewResourceConfigRaw(map[string]interface{}{
+					"name": "tf-test", "image": "busybox:1.35.0", attribute: []interface{}{throttleDevice(test.rate)},
+				})
+				diff, err := containerResource.Diff(ctx, state, config, test.meta(t))
+				if err != nil {
+					t.Fatalf("failed to diff the container: %s", err)
+				}
+				rateKey := fmt.Sprintf("%s.%d.rate", attribute, hashThrottleDevice(throttleDevice(test.rate)))
+				if diff == nil || diff.Attributes[rateKey] == nil {
+					t.Fatalf("expected a diff with the attribute %s, got %#v", rateKey, diff)
+				}
+				if got := diff.Attributes[rateKey].RequiresNew; got != test.wantReplacement {
+					t.Fatalf("expected the replacement of the container for the attribute %s to be %t, got %t", rateKey, test.wantReplacement, got)
+				}
+			})
+		}
 	}
 }
