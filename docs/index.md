@@ -182,7 +182,10 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   and keeps the one of your configuration in the state. Insecure registries are configured in the
   [`registries.conf`](https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md) of Podman instead of the `daemon.json` of Docker.
 - **Image builds**: `docker_image` and `docker_registry_image` build with buildx by default, which starts a BuildKit container on Podman.
-  With `use_legacy_builder` the image is built by Podman itself, where build `secrets` are not available.
+  That container does not allow `network_mode = "host"`, unless the build uses a `docker_buildx_builder`. Attestations cannot be loaded
+  into Podman, so `provenance` and `sbom` only accept a value which disables them.
+  With `use_legacy_builder` the image is built by Podman itself, where build `secrets`, `ulimit`, `extra_hosts`, `security_opt`
+  and `remote_context` are not available and the build containers always use the network of the host.
   `force_remove` only untags an image which is still used by a container, like on Docker.
 - **Default network**: the default network of Podman is called `podman`. The API also reports it as `bridge`, so `network_mode = "bridge"`
   keeps working, but the `network_data` of a container lists it with the name `podman`.
@@ -204,6 +207,7 @@ Rootless Podman runs without root privileges, which adds some limits of its own:
 - **Resource limits**: only the cgroup controllers which are delegated to the user can be used, typically `cpu`, `memory` and `pids`.
   `cpu_set` fails when the container starts, unless the `cpuset` controller is delegated as well. `device_cgroup_rules` are rejected.
 - **Ulimits**: rootless Podman 4.9 does not apply `ulimit`. The provider reports a warning in that case.
+- **Build limits**: with `use_legacy_builder` rootless Podman does not apply the `cpu_*` and `memory*` limits of a `build` block.
 - **Storage**: images, volumes and containers are separate for each user and for root. Resources created with the rootful socket are not visible through a rootless one and vice versa.
 
 ## Disabling Docker Daemon Checking
