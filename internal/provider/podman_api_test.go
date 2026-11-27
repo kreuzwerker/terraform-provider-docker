@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -371,5 +372,83 @@ func TestFindRepoTag(t *testing.T) {
 				t.Fatalf("expected '%s', got '%s'", tc.expected, actual)
 			}
 		})
+	}
+}
+
+func TestPodmanImagePush(t *testing.T) {
+	ctx := context.Background()
+	const authenticationRequired = "trying to reuse blob sha256:75f1d9657d88 at destination: checking whether a blob sha256:75f1d9657d88 exists in 127.0.0.1:15000/foo: authentication required"
+
+	t.Run("Should return the error Podman 5 answers with status 500 in the format of the progress stream", func(t *testing.T) {
+		var registryAuth string
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			registryAuth = r.Header.Get("X-Registry-Auth")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"errorDetail":{"message":"` + authenticationRequired + `"},"error":"` + authenticationRequired + `"}` + "\n"))
+		})
+		_, dockerClient := engine.client(t)
+
+		// the Docker client cannot read the reason of the failure
+		_, err := dockerClient.ImagePush(ctx, "127.0.0.1:15000/foo:1.0", image.PushOptions{RegistryAuth: "credentials"})
+		if !isUnreadableEngineError(err) {
+			t.Fatalf("expected an error of the Docker client without a message, got %v", err)
+		}
+
+		err = podmanImagePush(ctx, dockerClient, "127.0.0.1:15000/foo:1.0", "credentials")
+		if err == nil || err.Error() != authenticationRequired {
+			t.Fatalf("expected the error '%s', got %v", authenticationRequired, err)
+		}
+		if registryAuth != "credentials" {
+			t.Fatalf("expected the registry auth to be sent, got '%s'", registryAuth)
+		}
+		assertRequests(t, engine.recordedRequests(), "POST /v1.41/images/127.0.0.1:15000/foo/push?tag=1.0", "POST /v1.41/images/127.0.0.1:15000/foo/push?tag=1.0")
+	})
+
+	t.Run("Should return the error of the progress stream of a response with status 200", func(t *testing.T) {
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"The push refers to repository [127.0.0.1:15000/foo]"}` + "\n" + `{"errorDetail":{"message":"unauthorized"},"error":"unauthorized"}` + "\n"))
+		})
+		_, dockerClient := engine.client(t)
+
+		if err := podmanImagePush(ctx, dockerClient, "127.0.0.1:15000/foo", ""); err == nil || err.Error() != "unauthorized" {
+			t.Fatalf("expected the error 'unauthorized', got %v", err)
+		}
+		assertRequests(t, engine.recordedRequests(), "POST /v1.41/images/127.0.0.1:15000/foo/push?tag=latest")
+	})
+
+	t.Run("Should return the message of an error document", func(t *testing.T) {
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"cause":"image not known","message":"failed to find image foo: image not known","response":404}`))
+		})
+		_, dockerClient := engine.client(t)
+
+		if err := podmanImagePush(ctx, dockerClient, "foo:1.0", ""); err == nil || err.Error() != "failed to find image foo: image not known" {
+			t.Fatalf("expected the message of the error document, got %v", err)
+		}
+		assertRequests(t, engine.recordedRequests(), "POST /v1.41/images/foo/push?tag=1.0")
+	})
+
+	t.Run("Should succeed if the push succeeds", func(t *testing.T) {
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"The push refers to repository [127.0.0.1:15000/foo]"}` + "\n" + `{"status":"1.0: digest: sha256:e8e5cca392e3 size: 527"}` + "\n"))
+		})
+		_, dockerClient := engine.client(t)
+
+		if err := podmanImagePush(ctx, dockerClient, "127.0.0.1:15000/foo:1.0", ""); err != nil {
+			t.Fatalf("expected no error, got %s", err)
+		}
+	})
+}
+
+func TestIsUnreadableEngineError(t *testing.T) {
+	if isUnreadableEngineError(nil) {
+		t.Fatal("expected no error not to be an unreadable engine error")
+	}
+	if isUnreadableEngineError(fmt.Errorf("Error response from daemon: unauthorized")) {
+		t.Fatal("expected an error with a message not to be an unreadable engine error")
+	}
+	if !isUnreadableEngineError(fmt.Errorf("Error response from daemon: API returned a 500 (Internal Server Error) but provided no error-message")) {
+		t.Fatal("expected the error of the Docker client without a message to be an unreadable engine error")
 	}
 }

@@ -1,15 +1,19 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 
+	"github.com/distribution/reference"
 	"github.com/docker/docker/client"
 )
 
@@ -35,6 +39,27 @@ func podmanLibpodAPIVersion(podmanVersion string) string {
 // same way to the engine (unix socket, TCP, TLS or SSH) as every other call of the provider.
 // It returns the body of a successful response.
 func podmanLibpodRequest(ctx context.Context, dockerClient *client.Client, podmanVersion string, method string, path string, query url.Values) ([]byte, error) {
+	statusCode, body, err := podmanAPIRequest(ctx, dockerClient, method, "/v"+podmanLibpodAPIVersion(podmanVersion)+"/libpod"+path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		var apiError struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &apiError); err == nil && apiError.Message != "" {
+			return nil, fmt.Errorf("error response from the Podman API (status %d): %s", statusCode, apiError.Message)
+		}
+		return nil, fmt.Errorf("error response from the Podman API (status %d)", statusCode)
+	}
+
+	return body, nil
+}
+
+// podmanAPIRequest sends a request to the API of Podman through the dialer of the Docker client
+// and returns the status code and the body of the response.
+func podmanAPIRequest(ctx context.Context, dockerClient *client.Client, method string, path string, query url.Values, header http.Header) (int, []byte, error) {
 	dial := dockerClient.Dialer()
 	httpClient := &http.Client{
 		Transport: &http.Transport{
@@ -49,36 +74,86 @@ func podmanLibpodRequest(ctx context.Context, dockerClient *client.Client, podma
 	requestURL := url.URL{
 		Scheme:   "http",
 		Host:     "podman",
-		Path:     "/v" + podmanLibpodAPIVersion(podmanVersion) + "/libpod" + path,
+		Path:     path,
 		RawQuery: query.Encode(),
 	}
 	request, err := http.NewRequestWithContext(ctx, method, requestURL.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("error creating Podman API request: %w", err)
+		return 0, nil, fmt.Errorf("error creating Podman API request: %w", err)
+	}
+	for name, values := range header {
+		request.Header[name] = values
 	}
 
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("error sending Podman API request: %w", err)
+		return 0, nil, fmt.Errorf("error sending Podman API request: %w", err)
 	}
 	defer response.Body.Close() //nolint:errcheck
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return nil, fmt.Errorf("error reading Podman API response: %w", err)
+		return 0, nil, fmt.Errorf("error reading Podman API response: %w", err)
 	}
 
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		var apiError struct {
+	return response.StatusCode, body, nil
+}
+
+// isUnreadableEngineError returns true if the Docker client could not find an error message in
+// the error response of the engine.
+func isUnreadableEngineError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "but provided no error-message")
+}
+
+// podmanImagePush pushes an image like ImagePush of the Docker client and returns the error
+// of the engine. Podman 5 answers a failed push with status 500 and a body in the format of the
+// progress stream. The Docker client expects an error document for such a status and only
+// reports "API returned a 500 (Internal Server Error) but provided no error-message", so the
+// reason, e.g. "authentication required", is lost. registryAuth is the value of the
+// 'X-Registry-Auth' header.
+func podmanImagePush(ctx context.Context, dockerClient *client.Client, imageName string, registryAuth string) error {
+	named, err := parseImageName(imageName)
+	if err != nil {
+		return fmt.Errorf("error parsing image name %s: %w", imageName, err)
+	}
+
+	query := url.Values{}
+	if tagged, ok := reference.TagNameOnly(named).(reference.Tagged); ok {
+		query.Set("tag", tagged.Tag())
+	}
+	header := http.Header{}
+	if registryAuth != "" {
+		header.Set("X-Registry-Auth", registryAuth)
+	}
+
+	statusCode, body, err := podmanAPIRequest(ctx, dockerClient, http.MethodPost, "/v"+dockerClient.ClientVersion()+"/images/"+reference.FamiliarName(named)+"/push", query, header)
+	if err != nil {
+		return err
+	}
+
+	// the body is a stream of JSON documents, one for each progress or error message
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	for decoder.More() {
+		var message struct {
+			Error   string `json:"error"`
 			Message string `json:"message"`
 		}
-		if err := json.Unmarshal(body, &apiError); err == nil && apiError.Message != "" {
-			return nil, fmt.Errorf("error response from the Podman API (status %d): %s", response.StatusCode, apiError.Message)
+		if err := decoder.Decode(&message); err != nil {
+			break
 		}
-		return nil, fmt.Errorf("error response from the Podman API (status %d)", response.StatusCode)
+		if message.Error != "" {
+			return errors.New(message.Error)
+		}
+		if message.Message != "" && statusCode >= http.StatusMultipleChoices {
+			return errors.New(message.Message)
+		}
 	}
 
-	return body, nil
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("error response from the Podman API (status %d)", statusCode)
+	}
+
+	return nil
 }
 
 // podmanImageManifestDigest returns the digest of the manifest the image was pulled by. For a
