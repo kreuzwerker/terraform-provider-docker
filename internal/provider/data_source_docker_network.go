@@ -159,7 +159,11 @@ func dataSourceDockerNetworkRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("driver", network.Driver)
 	d.Set("options", network.Options)
 	d.Set("internal", network.Internal)
-	if err = d.Set("ipam_config", flattenIpamConfig(network.IPAM.Config)); err != nil {
+	ipamConfigs := network.IPAM.Config
+	if isPodman(ctx, meta) {
+		ipamConfigs = podmanIPAMConfigs(nil, ipamConfigs)
+	}
+	if err = d.Set("ipam_config", flattenIpamConfig(ipamConfigs)); err != nil {
 		log.Printf("[WARN] failed to set ipam config from API: %s", err)
 	}
 	if err = d.Set("containers", flattenContainers(network.Containers)); err != nil {
