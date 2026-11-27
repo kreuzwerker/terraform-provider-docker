@@ -697,6 +697,44 @@ func TestAccDockerImageResource_build(t *testing.T) {
 		},
 	})
 }
+
+// TestAccDockerImage_buildUlimits builds an image whose Dockerfile fails unless the ulimits of
+// the build block are applied to its RUN instructions.
+func TestAccDockerImage_buildUlimits(t *testing.T) {
+	buildContext := t.TempDir()
+	dockerfile := "FROM busybox:1.35.0\nRUN test \"$(ulimit -Sn):$(ulimit -Hn)\" = \"1024:2048\"\n"
+	if err := os.WriteFile(filepath.Join(buildContext, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
+		t.Fatalf("failed to write Dockerfile: %s", err)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "docker_image" "test" {
+  name = "tftest-image-ulimits:1.0"
+  build {
+    context  = "%s"
+    no_cache = true
+
+    ulimit {
+      name = "nofile"
+      soft = 1024
+      hard = 2048
+    }
+  }
+}
+`, strings.ReplaceAll(buildContext, "\\", "\\\\")),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet("docker_image.test", "image_id"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerImageResource_buildxCacheFromCacheTo(t *testing.T) {
 	wd, _ := os.Getwd()
 	context := strings.ReplaceAll((filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context")), "\\", "\\\\")

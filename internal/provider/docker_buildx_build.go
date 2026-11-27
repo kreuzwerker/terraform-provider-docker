@@ -358,13 +358,16 @@ func mapBuildAttributesToBuildOptions(buildAttributes map[string]interface{}, im
 
 	options.ulimits = dockeropts.NewUlimitOpt(nil)
 	if ulimits, ok := buildAttributes["ulimit"].([]interface{}); ok {
-		ulimitOpt := &dockeropts.UlimitOpt{}
+		// NewUlimitOpt allocates the map of the ulimits, the zero value of UlimitOpt panics on Set
+		ulimitOpt := dockeropts.NewUlimitOpt(nil)
 		for _, ulimit := range ulimits {
 			if ulimitMap, ok := ulimit.(map[string]interface{}); ok {
 				name, _ := ulimitMap["name"].(string)
 				hard, _ := ulimitMap["hard"].(int)
 				soft, _ := ulimitMap["soft"].(int)
-				ulimitOpt.Set(fmt.Sprintf("%s=%d:%d", name, soft, hard)) // nolint:errcheck
+				if err := ulimitOpt.Set(fmt.Sprintf("%s=%d:%d", name, soft, hard)); err != nil {
+					return options, fmt.Errorf("invalid ulimit '%s': %w", name, err)
+				}
 			}
 		}
 		options.ulimits = ulimitOpt
@@ -817,21 +820,13 @@ func dockerUlimitToControllerUlimit(u *dockeropts.UlimitOpt) *controllerapi.Ulim
 		return &controllerapi.UlimitOpt{Values: map[string]*controllerapi.Ulimit{}}
 	}
 	values := make(map[string]*controllerapi.Ulimit)
-	// TODO: commenting out the lines below is a workaround for the fact that the dockeropts.UlimitOpt returns a segmentation violation
-	// when calling GetList() on a nil value. No idea how to fix this, yet
-
-	// list := u.GetList()
-	// if list == nil {
-	// 	log.Printf("[WARN] GetList() returned nil")
-	// 	return &controllerapi.UlimitOpt{Values: values}
-	// }
-	// for _, u := range u.GetList() {
-	// 	values[u.Name] = &controllerapi.Ulimit{
-	// 		Name: u.Name,
-	// 		Hard: u.Hard,
-	// 		Soft: u.Soft,
-	// 	}
-	// }
+	for _, ulimit := range u.GetList() {
+		values[ulimit.Name] = &controllerapi.Ulimit{
+			Name: ulimit.Name,
+			Hard: ulimit.Hard,
+			Soft: ulimit.Soft,
+		}
+	}
 	return &controllerapi.UlimitOpt{Values: values}
 }
 
