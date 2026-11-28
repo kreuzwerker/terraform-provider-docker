@@ -996,3 +996,28 @@ func capabilitiesEqual(a, b []string) bool {
 
 	return true
 }
+
+// configuredContainerPorts returns those of the reported ports whose container port and protocol
+// are configured. With 'publish_all_ports' the engine reports the ports it published on its own
+// together with the configured ones.
+func configuredContainerPorts(configured []interface{}, reported []interface{}) []interface{} {
+	configuredKeys := make(map[string]struct{}, len(configured))
+	for _, rawPort := range configured {
+		if port, ok := rawPort.(map[string]interface{}); ok {
+			configuredKeys[containerPortKey(port)] = struct{}{}
+		}
+	}
+
+	ports := make([]interface{}, 0, len(reported))
+	for _, rawPort := range reported {
+		port, ok := rawPort.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, ok := configuredKeys[containerPortKey(port)]; ok {
+			ports = append(ports, rawPort)
+		}
+	}
+
+	return ports
+}

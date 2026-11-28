@@ -310,6 +310,23 @@ func TestFlattenDevices(t *testing.T) {
 	})
 }
 
+func TestConfiguredContainerPorts(t *testing.T) {
+	configured := []interface{}{testContainerPort(8080, 18080, "0.0.0.0", "tcp"), testContainerPort(53, 0, "0.0.0.0", "udp")}
+	reported := []interface{}{
+		testContainerPort(53, 32769, "0.0.0.0", "tcp"),
+		testContainerPort(53, 32770, "0.0.0.0", "udp"),
+		testContainerPort(8080, 18080, "0.0.0.0", "tcp"),
+		testContainerPort(8081, 32768, "0.0.0.0", "udp"),
+	}
+	want := []interface{}{testContainerPort(53, 32770, "0.0.0.0", "udp"), testContainerPort(8080, 18080, "0.0.0.0", "tcp")}
+	if got := configuredContainerPorts(configured, reported); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected the configured ports %#v, got %#v", want, got)
+	}
+	if got := configuredContainerPorts(nil, reported); len(got) != 0 {
+		t.Fatalf("expected no ports without configured ports, got %#v", got)
+	}
+}
+
 func TestDeviceCgroupRulesSchemaAndConversion(t *testing.T) {
 	schemaField, ok := resourceDockerContainer().Schema["device_cgroup_rules"]
 	if !ok {
