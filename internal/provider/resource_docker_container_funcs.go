@@ -1115,14 +1115,8 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 				Resources: resources,
 			}
 
-			if ms, ok := d.GetOk("memory_swap"); ok {
-				a := int64(ms.(int))
-				if a > 0 {
-					a = a * 1024 * 1024
-				}
-				// QF1008: could remove embedded field "Resources" from selector
-				updateConfig.Resources.MemorySwap = a //nolint:staticcheck
-			}
+			// QF1008: could remove embedded field "Resources" from selector
+			updateConfig.Resources.MemorySwap = containerUpdateMemorySwap(d.Get("memory").(int), d.Get("memory_swap").(int)) //nolint:staticcheck
 			_, err = client.ContainerUpdate(ctx, d.Id(), updateConfig)
 			if err != nil {
 				// A version of Podman without the update endpoint answers with a plain 'Not Found'
@@ -1190,6 +1184,24 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 	d.SetId("")
 	return nil
+}
+
+// containerUpdateMemorySwap returns the swap limit in bytes to update a container with, for the
+// memory and swap limits in megabytes. A container which is created with a memory limit and without
+// a swap limit gets twice the memory limit as its swap limit. The update asks for the same, so
+// that a swap limit which is not configured anymore, or which was changed outside of Terraform, is
+// reset and the memory limit can be raised above the previous swap limit.
+func containerUpdateMemorySwap(memory int, memorySwap int) int64 {
+	switch {
+	case memorySwap > 0:
+		return int64(memorySwap) * 1024 * 1024
+	case memorySwap < 0:
+		return int64(memorySwap)
+	case memory > 0:
+		return 2 * int64(memory) * 1024 * 1024
+	}
+
+	return 0
 }
 
 // stopContainer stops a container. Podman refuses to stop a paused container, which Docker
