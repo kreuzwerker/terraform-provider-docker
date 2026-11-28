@@ -2083,7 +2083,12 @@ func TestAccDockerContainer_noDriftNetwork(t *testing.T) {
 func TestAccDockerContainer_noDriftMounts(t *testing.T) {
 	var c container.InspectResponse
 	resourceName := "docker_container.foo"
-	config := loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftMountsConfig")
+	// Podman ignores the volume options of a mount, the provider only accepts the ones without effect
+	volumeOptions := "no_copy = true"
+	if testAccRunsOnPodman(t) {
+		volumeOptions = `driver_name = "local"`
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftMountsConfig"), volumeOptions)
 
 	testCheck := func(*terraform.State) error {
 		destinations := map[string]container.MountPoint{}
