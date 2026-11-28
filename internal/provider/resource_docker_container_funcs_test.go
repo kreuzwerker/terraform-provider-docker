@@ -138,6 +138,25 @@ func TestDockerContainerSchema_changesAreApplied(t *testing.T) {
 			t.Errorf("expected a change of '%s' to force a new container", name)
 		}
 	}
+
+	// A block which forces a new container only does so when a block is added or removed. A change
+	// inside of a block is the change of its attributes, which have to force the new container themselves.
+	var checkNested func(path string, attributes map[string]*schema.Schema)
+	checkNested = func(path string, attributes map[string]*schema.Schema) {
+		for name, attribute := range attributes {
+			if !attribute.ForceNew && (attribute.Optional || attribute.Required) {
+				t.Errorf("a change of '%s.%s' is planned as an update in place although '%s' forces a new container", path, name, path)
+			}
+			if nested, ok := attribute.Elem.(*schema.Resource); ok {
+				checkNested(path+"."+name, nested.Schema)
+			}
+		}
+	}
+	for name, attribute := range resourceDockerContainer().Schema {
+		if nested, ok := attribute.Elem.(*schema.Resource); ok && attribute.ForceNew {
+			checkNested(name, nested.Schema)
+		}
+	}
 }
 
 func TestStopContainer(t *testing.T) {
