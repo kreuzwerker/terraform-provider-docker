@@ -55,6 +55,50 @@ var containerUpdatableAttributes = []string{
 	"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
 }
 
+// containerLimitsWithoutReset are the attributes of a container which are changed in place, but
+// cannot be reset that way: the engines read a limit of zero in an update as "leave it as it is".
+var containerLimitsWithoutReset = []string{
+	"cpu_shares", "memory", "memory_reservation", "cpu_set",
+	"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
+}
+
+// isUnsetContainerLimit returns true if the value of a limit of a container means that there is none.
+func isUnsetContainerLimit(value interface{}) bool {
+	switch v := value.(type) {
+	case int:
+		return v == 0
+	case string:
+		return v == ""
+	case *schema.Set:
+		return v == nil || v.Len() == 0
+	}
+
+	return value == nil
+}
+
+// forceNewForRemovedContainerLimits replaces a container if one of its limits is removed, as an
+// update cannot remove it: the container would keep the limit, whatever the state says.
+func forceNewForRemovedContainerLimits(d *schema.ResourceDiff) error {
+	// only an existing container can be updated
+	if d.Id() == "" {
+		return nil
+	}
+
+	for _, attribute := range containerLimitsWithoutReset {
+		if !d.HasChange(attribute) {
+			continue
+		}
+		if oldValue, newValue := d.GetChange(attribute); isUnsetContainerLimit(oldValue) || !isUnsetContainerLimit(newValue) {
+			continue
+		}
+		if err := d.ForceNew(attribute); err != nil {
+			return fmt.Errorf("failed to force the replacement of the container for %s: %w", attribute, err)
+		}
+	}
+
+	return nil
+}
+
 // podmanContainerLookups resolves the names of a configuration to what Podman reports instead of them.
 // Each function returns an empty string if the name cannot be resolved.
 type podmanContainerLookups struct {
@@ -630,11 +674,15 @@ func podmanContainerUnsupportedSetting(gpus string, deviceRequests int, runtime 
 	return nil
 }
 
-// resourceDockerContainerCustomizeDiff adapts the plan of a container to Podman. It fails the plan
-// for the settings Podman would silently ignore and replaces a container instead of updating it in
-// place if the engine is a version of Podman without the endpoint to update a container.
-// Docker is not affected.
+// resourceDockerContainerCustomizeDiff replaces a container if one of its limits is removed, which
+// an update cannot do, and adapts the plan of a container to Podman: it fails the plan for the
+// settings Podman would silently ignore and replaces a container instead of updating it in place
+// if the engine is a version of Podman without the endpoint to update a container.
 func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if err := forceNewForRemovedContainerLimits(d); err != nil {
+		return err
+	}
+
 	gpus, _ := d.Get("gpus").(string)
 	runtime, _ := d.Get("runtime").(string)
 	deviceRequests := 0
