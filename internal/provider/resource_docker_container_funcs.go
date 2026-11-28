@@ -936,7 +936,7 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 		})
 	}
 	d.Set("runtime", container.HostConfig.Runtime)
-	d.Set("platform", container.Platform)
+	d.Set("platform", containerPlatformForState(d.Get("platform").(string), container.Platform))
 	d.Set("mounts", getDockerContainerMounts(container))
 	// volumes
 	d.Set("tmpfs", container.HostConfig.Tmpfs)

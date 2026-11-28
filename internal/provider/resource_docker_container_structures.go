@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/containerd/platforms"
 	"github.com/docker/docker/api/types/blkiodev"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
@@ -747,6 +748,22 @@ func parseLinuxSignal(rawSignal string) (int, bool) {
 	}
 
 	return number + offset, true
+}
+
+// containerPlatformForState returns the value of the 'platform' attribute for a container. The
+// engines only report the operating system of a container, e.g. 'linux' for 'linux/amd64'. The
+// configured platform is kept if it is a platform of the reported operating system.
+func containerPlatformForState(configured string, reported string) string {
+	if configured == "" || configured == reported {
+		return reported
+	}
+
+	platform, err := platforms.Parse(configured)
+	if err != nil || platform.OS != reported {
+		return reported
+	}
+
+	return configured
 }
 
 // stopSignalForState returns the value of the 'stop_signal' attribute for a container. Docker reports

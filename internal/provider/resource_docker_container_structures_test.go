@@ -294,6 +294,30 @@ func TestContainerImageForState(t *testing.T) {
 	}
 }
 
+func TestContainerPlatformForState(t *testing.T) {
+	tests := []struct {
+		configured string
+		reported   string
+		want       string
+	}{
+		{configured: "", reported: "linux", want: "linux"},
+		{configured: "linux", reported: "linux", want: "linux"},
+		{configured: "linux/amd64", reported: "linux", want: "linux/amd64"},
+		{configured: "linux/arm64/v8", reported: "linux", want: "linux/arm64/v8"},
+		{configured: "windows/amd64", reported: "linux", want: "linux"},
+		{configured: "linux/amd64", reported: "", want: ""},
+		{configured: "not a platform", reported: "linux", want: "linux"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.configured+"/"+test.reported, func(t *testing.T) {
+			if got := containerPlatformForState(test.configured, test.reported); got != test.want {
+				t.Fatalf("expected %q, got %q", test.want, got)
+			}
+		})
+	}
+}
+
 func TestStopSignalForState(t *testing.T) {
 	tests := []struct {
 		configured string
