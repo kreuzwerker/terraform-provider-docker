@@ -926,3 +926,38 @@ func TestPodmanContainerHealthcheck(t *testing.T) {
 		t.Fatalf("expected the reported healthcheck, got %#v", c.Config.Healthcheck)
 	}
 }
+
+func TestPodmanContainerUsernsMode(t *testing.T) {
+	tests := []struct {
+		configured string
+		reported   string
+		want       string
+	}{
+		{configured: "", reported: "", want: ""},
+		// the mode of an imported container, or the default of a rootless Podman
+		{configured: "", reported: "private", want: "private"},
+		{configured: "host", reported: "", want: "host"},
+		{configured: "keep-id", reported: "private", want: "keep-id"},
+		{configured: "keep-id:uid=200,gid=210", reported: "private", want: "keep-id:uid=200,gid=210"},
+		{configured: "auto", reported: "private", want: "auto"},
+		{configured: "nomap", reported: "private", want: "nomap"},
+		{configured: "private", reported: "private", want: "private"},
+		{configured: "keep-id", reported: "", want: "keep-id"},
+		// the container has a user namespace of its own although the one of the host was asked for
+		{configured: "host", reported: "private", want: "private"},
+		{configured: "keep-id", reported: "host", want: "host"},
+	}
+
+	for _, test := range tests {
+		if got := podmanContainerUsernsMode(test.configured, test.reported); got != test.want {
+			t.Errorf("expected the mode %q for the configured mode %q and the reported mode %q, got %q", test.want, test.configured, test.reported, got)
+		}
+	}
+
+	d := testContainerResourceData(t, map[string]interface{}{"userns_mode": "keep-id"})
+	reported := podmanDefaultContainer()
+	reported.HostConfig.UsernsMode = "private" //nolint:staticcheck
+	if c := podmanContainerForState(d, reported, podmanContainerLookups{}); c.HostConfig.UsernsMode != "keep-id" {
+		t.Fatalf("expected the configured user namespace mode 'keep-id', got '%s'", c.HostConfig.UsernsMode)
+	}
+}

@@ -81,8 +81,10 @@ func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client)
 // podmanContainerForState returns the container as Docker would report it, for the settings the
 // Docker-compatible API of Podman reports differently although they are as configured:
 //
-//   - 'domainname', 'log_opts', 'sysctls', 'storage_opts', 'device_cgroup_rules', 'device_requests',
-//     'userns_mode' and the permissions of 'devices' are not reported at all
+//   - 'domainname', 'log_opts', 'sysctls', 'storage_opts', 'device_cgroup_rules', 'device_requests'
+//     and the permissions of 'devices' are not reported at all
+//   - 'userns_mode' is reported as 'private' for every mode which gives the container a user
+//     namespace of its own, and not at all otherwise
 //   - 'runtime' is always reported as 'oci'
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
@@ -133,9 +135,7 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 	if deviceRequests := d.Get("device_requests").(*schema.Set); deviceRequests.Len() > 0 && len(hostConfig.DeviceRequests) == 0 {
 		hostConfig.DeviceRequests = deviceRequestsSetToDockerRequests(deviceRequests)
 	}
-	if hostConfig.UsernsMode == "" {
-		hostConfig.UsernsMode = container.UsernsMode(d.Get("userns_mode").(string))
-	}
+	hostConfig.UsernsMode = container.UsernsMode(podmanContainerUsernsMode(d.Get("userns_mode").(string), string(hostConfig.UsernsMode)))
 
 	// Podman derives the swap limit from the memory limit if none or an unlimited one is requested
 	if memorySwap := d.Get("memory_swap").(int); memorySwap <= 0 && hostConfig.Memory > 0 && hostConfig.MemorySwap == 2*hostConfig.Memory {
@@ -176,6 +176,31 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 	hostConfig.NetworkMode = container.NetworkMode(podmanContainerNetworkMode(d.Get("network_mode").(string), string(hostConfig.NetworkMode), networks, lookups))
 
 	return c
+}
+
+// podmanUsernsModePrivate is what Podman reports as the user namespace mode of a container
+// which has a user namespace of its own.
+const podmanUsernsModePrivate = "private"
+
+// podmanContainerUsernsMode returns the user namespace mode for the state. Podman does not report
+// the mode a container was created with: a container with a user namespace of its own is reported
+// as 'private', whether it was created with 'keep-id', 'auto', 'nomap' or another mode of Podman,
+// and a container in the user namespace of the host is reported without a mode. The configured mode
+// is kept if it fits to what is reported.
+func podmanContainerUsernsMode(configured string, reported string) string {
+	if configured == "" {
+		return reported
+	}
+
+	configuredIsHost := container.UsernsMode(configured).IsHost()
+	switch {
+	case reported == "":
+		return configured
+	case reported == podmanUsernsModePrivate && !configuredIsHost:
+		return configured
+	}
+
+	return reported
 }
 
 // podmanContainerHealthcheck returns the healthcheck for the state. A duration or the number of
