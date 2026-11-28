@@ -225,3 +225,26 @@ func TestStopContainer(t *testing.T) {
 		}
 	})
 }
+
+func TestContainerUpdateMemorySwap(t *testing.T) {
+	const megabyte = 1024 * 1024
+	tests := []struct {
+		memory     int
+		memorySwap int
+		want       int64
+	}{
+		{memory: 0, memorySwap: 0, want: 0},
+		{memory: 64, memorySwap: 256, want: 256 * megabyte},
+		{memory: 0, memorySwap: 256, want: 256 * megabyte},
+		// unlimited swap
+		{memory: 64, memorySwap: -1, want: -1},
+		// the default of the engines for a container with a memory limit only
+		{memory: 64, memorySwap: 0, want: 128 * megabyte},
+	}
+
+	for _, test := range tests {
+		if got := containerUpdateMemorySwap(test.memory, test.memorySwap); got != test.want {
+			t.Errorf("expected the swap limit %d for memory %d and memory_swap %d, got %d", test.want, test.memory, test.memorySwap, got)
+		}
+	}
+}
