@@ -961,3 +961,31 @@ func TestPodmanContainerUsernsMode(t *testing.T) {
 		t.Fatalf("expected the configured user namespace mode 'keep-id', got '%s'", c.HostConfig.UsernsMode)
 	}
 }
+
+func TestPodmanContainerForState_logDriver(t *testing.T) {
+	tests := []struct {
+		configured string
+		reported   string
+		want       string
+	}{
+		// Podman reports its own file log driver under the name of the one of Docker
+		{configured: "k8s-file", reported: "json-file", want: "k8s-file"},
+		{configured: "k8s-file", reported: "k8s-file", want: "k8s-file"},
+		{configured: "json-file", reported: "json-file", want: "json-file"},
+		{configured: "k8s-file", reported: "journald", want: "journald"},
+		{configured: "journald", reported: "json-file", want: "json-file"},
+		{configured: "", reported: "json-file", want: "json-file"},
+	}
+
+	for _, test := range tests {
+		raw := map[string]interface{}{}
+		if test.configured != "" {
+			raw["log_driver"] = test.configured
+		}
+		reported := podmanDefaultContainer()
+		reported.HostConfig.LogConfig.Type = test.reported
+		if c := podmanContainerForState(testContainerResourceData(t, raw), reported, podmanContainerLookups{}); c.HostConfig.LogConfig.Type != test.want {
+			t.Errorf("expected the log driver %q for the configured driver %q and the reported driver %q, got %q", test.want, test.configured, test.reported, c.HostConfig.LogConfig.Type)
+		}
+	}
+}

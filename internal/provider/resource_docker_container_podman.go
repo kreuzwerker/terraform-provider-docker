@@ -23,6 +23,14 @@ import (
 // which OCI runtime (crun, runc, ...) runs it.
 const podmanGenericRuntime = "oci"
 
+const (
+	// podmanFileLogDriver is the log driver of Podman which writes the log of a container to a file.
+	podmanFileLogDriver = "k8s-file"
+	// dockerFileLogDriver is the name of the equivalent log driver of Docker. The Docker-compatible
+	// API of Podman accepts both names and reports this one for both.
+	dockerFileLogDriver = "json-file"
+)
+
 // podmanFirstVersionWithContainerUpdate is the first major version of Podman which
 // implements the endpoint to update the resources and the restart policy of a container.
 const podmanFirstVersionWithContainerUpdate = 5
@@ -85,7 +93,7 @@ func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client)
 //     and the permissions of 'devices' are not reported at all
 //   - 'userns_mode' is reported as 'private' for every mode which gives the container a user
 //     namespace of its own, and not at all otherwise
-//   - 'runtime' is always reported as 'oci'
+//   - 'runtime' is always reported as 'oci', the 'log_driver' 'k8s-file' as 'json-file'
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
 //   - the settings of a 'healthcheck' which are left at zero are reported with the defaults of Podman
@@ -118,6 +126,10 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 
 	if runtime := d.Get("runtime").(string); runtime != "" && hostConfig.Runtime == podmanGenericRuntime {
 		hostConfig.Runtime = runtime
+	}
+	// 'k8s-file' is the log driver of Podman which writes the log to a file, like 'json-file' of Docker
+	if d.Get("log_driver").(string) == podmanFileLogDriver && hostConfig.LogConfig.Type == dockerFileLogDriver {
+		hostConfig.LogConfig.Type = podmanFileLogDriver
 	}
 	if logOpts := d.Get("log_opts").(map[string]interface{}); len(logOpts) > 0 && len(hostConfig.LogConfig.Config) == 0 {
 		hostConfig.LogConfig.Config = mapTypeMapValsToString(logOpts)
