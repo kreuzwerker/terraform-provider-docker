@@ -248,6 +248,40 @@ func TestDeviceCgroupRulesSchemaAndConversion(t *testing.T) {
 	}
 }
 
+func TestFlattenContainerNetworks(t *testing.T) {
+	if got := flattenContainerNetworks(nil); len(got) != 0 {
+		t.Fatalf("expected no networks without network settings, got %#v", got)
+	}
+
+	settings := &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{
+		"tftest-c": {IPAddress: "10.0.3.2", IPPrefixLen: 24, Gateway: "10.0.3.1", MacAddress: "02:42:0a:00:03:02"},
+		"tftest-a": {IPAddress: "10.0.1.2", IPPrefixLen: 24, Gateway: "10.0.1.1", GlobalIPv6Address: "fd00:1::2", GlobalIPv6PrefixLen: 64, IPv6Gateway: "fd00:1::1"},
+		"tftest-d": nil,
+		"tftest-b": {IPAddress: "10.0.2.2", IPPrefixLen: 16, Gateway: "10.0.2.1"},
+	}}
+	want := []interface{}{
+		map[string]interface{}{
+			"network_name": "tftest-a", "ip_address": "10.0.1.2", "ip_prefix_length": 24, "gateway": "10.0.1.1",
+			"global_ipv6_address": "fd00:1::2", "global_ipv6_prefix_length": 64, "ipv6_gateway": "fd00:1::1", "mac_address": "",
+		},
+		map[string]interface{}{
+			"network_name": "tftest-b", "ip_address": "10.0.2.2", "ip_prefix_length": 16, "gateway": "10.0.2.1",
+			"global_ipv6_address": "", "global_ipv6_prefix_length": 0, "ipv6_gateway": "", "mac_address": "",
+		},
+		map[string]interface{}{
+			"network_name": "tftest-c", "ip_address": "10.0.3.2", "ip_prefix_length": 24, "gateway": "10.0.3.1",
+			"global_ipv6_address": "", "global_ipv6_prefix_length": 0, "ipv6_gateway": "", "mac_address": "02:42:0a:00:03:02",
+		},
+	}
+
+	// the order of a map differs from one iteration to the next
+	for i := 0; i < 20; i++ {
+		if got := flattenContainerNetworks(settings); !reflect.DeepEqual(got, want) {
+			t.Fatalf("expected the networks sorted by their name %#v, got %#v", want, got)
+		}
+	}
+}
+
 func TestContainerImageForState(t *testing.T) {
 	const imageID = "sha256:95f45f955052d6485b34fb167a1b938e3dd684b4fc43115a77faf23593d4c513"
 
