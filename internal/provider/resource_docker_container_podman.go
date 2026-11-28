@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
@@ -85,6 +86,7 @@ func newPodmanContainerLookups(ctx context.Context, dockerClient *client.Client)
 //   - 'runtime' is always reported as 'oci'
 //   - 'capabilities', 'security_opts' and 'ulimit' are reported in the spelling of Podman and together
 //     with its defaults, 'memory_swap' is derived from 'memory'
+//   - the settings of a 'healthcheck' which are left at zero are reported with the defaults of Podman
 //   - 'network_mode' is reported as 'bridge' for every network
 //   - 'mounts' are only reported as mount points and 'tmpfs' with the default options of Podman
 //
@@ -104,6 +106,12 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 
 	if config.Domainname == "" {
 		config.Domainname = d.Get("domainname").(string)
+	}
+
+	if configuredHealthchecks := d.Get("healthcheck").([]interface{}); len(configuredHealthchecks) > 0 && config.Healthcheck != nil {
+		if configuredHealthcheck, ok := configuredHealthchecks[0].(map[string]interface{}); ok {
+			config.Healthcheck = podmanContainerHealthcheck(configuredHealthcheck, *config.Healthcheck)
+		}
 	}
 
 	if runtime := d.Get("runtime").(string); runtime != "" && hostConfig.Runtime == podmanGenericRuntime {
@@ -168,6 +176,36 @@ func podmanContainerForState(d *schema.ResourceData, c container.InspectResponse
 	hostConfig.NetworkMode = container.NetworkMode(podmanContainerNetworkMode(d.Get("network_mode").(string), string(hostConfig.NetworkMode), networks, lookups))
 
 	return c
+}
+
+// podmanContainerHealthcheck returns the healthcheck for the state. A duration or the number of
+// retries which is zero asks the engine for its default. Docker reports zero for it, Podman the
+// default it applied, e.g. a timeout of 30 seconds and 3 retries. The zero of the configuration is kept
+// in this case, as the settings of a healthcheck cannot change after the container was created.
+func podmanContainerHealthcheck(configured map[string]interface{}, reported container.HealthConfig) *container.HealthConfig {
+	isZeroDuration := func(key string) bool {
+		value, _ := configured[key].(string)
+		duration, err := time.ParseDuration(value)
+		return err != nil || duration == 0
+	}
+
+	if isZeroDuration("interval") {
+		reported.Interval = 0
+	}
+	if isZeroDuration("timeout") {
+		reported.Timeout = 0
+	}
+	if isZeroDuration("start_period") {
+		reported.StartPeriod = 0
+	}
+	if isZeroDuration("start_interval") {
+		reported.StartInterval = 0
+	}
+	if retries, _ := configured["retries"].(int); retries == 0 {
+		reported.Retries = 0
+	}
+
+	return &reported
 }
 
 // podmanContainerCapabilities returns the added and dropped capabilities for the state.
