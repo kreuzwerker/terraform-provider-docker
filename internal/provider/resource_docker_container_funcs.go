@@ -559,7 +559,7 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 			dstPath := "/"
 			uploadContent := bytes.NewReader(buf.Bytes())
 			options := container.CopyToContainerOptions{
-				CopyUIDGID: owner != "" || group != "",
+				CopyUIDGID: uploadCopyUIDGID(owner, group, isPodman(ctx, meta)),
 			}
 			if err := client.CopyToContainer(ctx, retContainer.ID, dstPath, uploadContent, options); err != nil {
 				return diag.Errorf("Unable to upload volume content: %s", err)
