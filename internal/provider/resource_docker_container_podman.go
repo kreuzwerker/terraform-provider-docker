@@ -46,7 +46,15 @@ const (
 	podmanNoDeviceRequestsReason = "the Docker compatible API of Podman %s ignores device requests, the container would be started without the devices. Device requests need Podman %d or newer"
 	// podmanNoRuntimeSelectionReason is the reason why another runtime than the default one is unsupported on Podman.
 	podmanNoRuntimeSelectionReason = "the Docker compatible API of Podman cannot select the OCI runtime of a container, every container is run by the default runtime '%s' of the engine"
+	// podmanNoEndpointSettingReason is the reason why some settings of 'networks_advanced' are unsupported on Podman.
+	podmanNoEndpointSettingReason = "the Docker compatible API of Podman ignores this setting when it connects a container to a network, the container would be connected without it"
+	// podmanNoVolumeOptionsReason is the reason why the volume options of a mount are unsupported on Podman.
+	podmanNoVolumeOptionsReason = "the Docker compatible API of Podman ignores the volume options of a mount, the volume would be mounted without them. Create the volume with a docker_volume resource to set its driver, driver options and labels"
 )
+
+// podmanVolumeDriver is the only volume driver of Podman which needs no plugin. A mount
+// which asks for it gets what it asks for, although Podman ignores the volume options.
+const podmanVolumeDriver = "local"
 
 // containerUpdatableAttributes are the attributes of a container which are changed in place
 // with the update endpoint of the engine.
@@ -706,9 +714,108 @@ func podmanContainerUnsupportedSetting(gpus string, deviceRequests int, runtime 
 	return nil
 }
 
+// podmanContainerUnsupportedNetworkSetting returns the error for the first setting of the given
+// 'networks_advanced' blocks which Podman accepts and ignores when a container is connected to a
+// network: the link-local addresses, the driver options and the gateway priority of the endpoint.
+func podmanContainerUnsupportedNetworkSetting(networksAdvanced []interface{}) error {
+	for _, rawNetwork := range networksAdvanced {
+		advancedNetwork, ok := rawNetwork.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		setting := ""
+		if linkLocalIPs, ok := advancedNetwork["link_local_ips"].(*schema.Set); ok && linkLocalIPs.Len() > 0 {
+			setting = "link_local_ips"
+		} else if driverOpts, ok := advancedNetwork["driver_opts"].(*schema.Set); ok && driverOpts.Len() > 0 {
+			setting = "driver_opts"
+		} else if gwPriority, ok := advancedNetwork["gw_priority"].(int); ok && gwPriority != 0 {
+			setting = "gw_priority"
+		}
+		if setting != "" {
+			return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`%s` of `networks_advanced` of docker_container", setting), podmanNoEndpointSettingReason))
+		}
+	}
+
+	return nil
+}
+
+// podmanUnsupportedVolumeOption returns the error for a volume option of the mount with the given target.
+func podmanUnsupportedVolumeOption(setting string, target string) error {
+	return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`%s` of the `volume_options` of the mount '%s' of docker_container", setting, target), podmanNoVolumeOptionsReason))
+}
+
+// podmanContainerUnsupportedMountSetting returns the error for the first of the given mounts with
+// volume options, which Podman accepts and ignores: the volume is created without the labels, the
+// driver and its options, the content of the image is copied into it in spite of 'no_copy' and it
+// is mounted as a whole in spite of 'subpath'. The driver 'local' is the one Podman uses anyway.
+func podmanContainerUnsupportedMountSetting(mounts []mount.Mount) error {
+	for _, configuredMount := range mounts {
+		volumeOptions := configuredMount.VolumeOptions
+		if configuredMount.Type != mount.TypeVolume || volumeOptions == nil {
+			continue
+		}
+
+		switch {
+		case volumeOptions.NoCopy:
+			return podmanUnsupportedVolumeOption("no_copy", configuredMount.Target)
+		case len(volumeOptions.Labels) > 0:
+			return podmanUnsupportedVolumeOption("labels", configuredMount.Target)
+		case volumeOptions.DriverConfig != nil && volumeOptions.DriverConfig.Name != "" && volumeOptions.DriverConfig.Name != podmanVolumeDriver:
+			return podmanUnsupportedVolumeOption("driver_name", configuredMount.Target)
+		case volumeOptions.DriverConfig != nil && len(volumeOptions.DriverConfig.Options) > 0:
+			return podmanUnsupportedVolumeOption("driver_options", configuredMount.Target)
+		case volumeOptions.Subpath != "":
+			return podmanUnsupportedVolumeOption("subpath", configuredMount.Target)
+		}
+	}
+
+	return nil
+}
+
+// podmanContainerUnsupportedPlannedMountSetting is podmanContainerUnsupportedMountSetting for the
+// mounts of a plan. The plan does not give access to the options of a new or changed mount as a
+// whole, only to their attributes one by one: changedKeys are the keys of the changed attributes of
+// the 'mounts', like 'mounts.2635620190.volume_options.0.no_copy', and get returns their planned values.
+func podmanContainerUnsupportedPlannedMountSetting(changedKeys []string, get func(key string) interface{}) error {
+	keys := append([]string{}, changedKeys...)
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		parts := strings.Split(key, ".")
+		if len(parts) < 5 || parts[0] != "mounts" || parts[2] != "volume_options" {
+			continue
+		}
+
+		setting := parts[4]
+		isSet := false
+		switch value := get(key).(type) {
+		case bool:
+			isSet = setting == "no_copy" && value
+		case string:
+			switch setting {
+			case "driver_name":
+				isSet = value != "" && value != podmanVolumeDriver
+			case "subpath", "driver_options":
+				isSet = value != ""
+			}
+		case int:
+			// the number of labels or driver options
+			isSet = (setting == "labels" || setting == "driver_options") && len(parts) == 6 && value > 0
+		}
+		if isSet {
+			target, _ := get(strings.Join(parts[:2], ".") + ".target").(string)
+			return podmanUnsupportedVolumeOption(setting, target)
+		}
+	}
+
+	return nil
+}
+
 // resourceDockerContainerCustomizeDiff replaces a container if one of its limits is removed, which
 // an update cannot do, and adapts the plan of a container to Podman: it fails the plan for the
-// settings Podman would silently ignore and replaces a container instead of updating it in place
+// settings Podman would silently ignore, like some settings of its networks and the volume options
+// of its mounts, and replaces a container instead of updating it in place
 // if the engine is a version of Podman without the endpoint to update a container, or for the
 // settings this endpoint does not apply.
 func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
@@ -723,6 +830,17 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 		deviceRequests = configuredDeviceRequests.Len()
 	}
 
+	var ignoredSetting error
+	if networksAdvanced, ok := d.Get("networks_advanced").(*schema.Set); ok {
+		ignoredSetting = podmanContainerUnsupportedNetworkSetting(networksAdvanced.List())
+	}
+	if mounts, ok := d.Get("mounts").(*schema.Set); ok && ignoredSetting == nil {
+		ignoredSetting = podmanContainerUnsupportedMountSetting(expandContainerMounts(mounts))
+	}
+	if ignoredSetting == nil {
+		ignoredSetting = podmanContainerUnsupportedPlannedMountSetting(d.GetChangedKeysPrefix("mounts"), d.Get)
+	}
+
 	// only an existing container can be updated
 	changed := make([]string, 0)
 	if d.Id() != "" {
@@ -732,13 +850,16 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 			}
 		}
 	}
-	if len(changed) == 0 && gpus == "" && deviceRequests == 0 && (runtime == "" || runtime == podmanGenericRuntime) {
+	if len(changed) == 0 && gpus == "" && deviceRequests == 0 && (runtime == "" || runtime == podmanGenericRuntime) && ignoredSetting == nil {
 		return nil
 	}
 
 	providerConfig, ok := meta.(*ProviderConfig)
 	if !ok || providerConfig == nil || !providerConfig.IsPodman(ctx) {
 		return nil
+	}
+	if ignoredSetting != nil {
+		return ignoredSetting
 	}
 	podmanVersion := providerConfig.PodmanVersion(ctx)
 

@@ -23,7 +23,7 @@ resource "docker_container" "foo" {
     read_only = true
 
     volume_options {
-      no_copy = true
+      %s
     }
   }
 

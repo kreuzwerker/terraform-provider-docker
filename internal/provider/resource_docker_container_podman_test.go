@@ -764,6 +764,154 @@ func TestPodmanContainerUnsupportedSetting(t *testing.T) {
 	}
 }
 
+func TestPodmanContainerUnsupportedNetworkSetting(t *testing.T) {
+	stringSet := func(values ...interface{}) *schema.Set {
+		return schema.NewSet(schema.HashString, values)
+	}
+	unsupported := func(setting string) string {
+		return "`" + setting + "` of `networks_advanced` of docker_container is not supported when the provider is connected to Podman: " + podmanNoEndpointSettingReason
+	}
+
+	tests := []struct {
+		name      string
+		networks  []interface{}
+		wantError string
+	}{
+		{name: "no networks"},
+		{
+			name: "settings Podman applies",
+			networks: []interface{}{map[string]interface{}{
+				"name": "tf-test", "aliases": stringSet("tf-alias"), "ipv4_address": "10.0.1.10", "ipv6_address": "fd00::10", "mac_address": "02:42:0a:00:01:0a",
+				"link_local_ips": stringSet(), "driver_opts": stringSet(), "gw_priority": 0,
+			}},
+		},
+		{
+			name:      "link-local addresses",
+			networks:  []interface{}{map[string]interface{}{"name": "tf-test"}, map[string]interface{}{"name": "tf-other", "link_local_ips": stringSet("169.254.10.10")}},
+			wantError: unsupported("link_local_ips"),
+		},
+		{name: "driver options", networks: []interface{}{map[string]interface{}{"name": "tf-test", "driver_opts": stringSet("com.docker.network.endpoint.ifname=eth9")}}, wantError: unsupported("driver_opts")},
+		{name: "gateway priority", networks: []interface{}{map[string]interface{}{"name": "tf-test", "gw_priority": 5}}, wantError: unsupported("gw_priority")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := podmanContainerUnsupportedNetworkSetting(test.networks)
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected no error, got %q", err)
+			case test.wantError != "" && (err == nil || err.Error() != test.wantError):
+				t.Fatalf("expected the error %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
+func TestPodmanContainerUnsupportedMountSetting(t *testing.T) {
+	volumeMount := func(volumeOptions *mount.VolumeOptions) []mount.Mount {
+		return []mount.Mount{
+			{Type: mount.TypeBind, Source: "/srv", Target: "/srv", BindOptions: &mount.BindOptions{Propagation: mount.PropagationRSlave}},
+			{Type: mount.TypeVolume, Source: "tf-test", Target: "/data", VolumeOptions: volumeOptions},
+		}
+	}
+	unsupported := func(setting string) string {
+		return "`" + setting + "` of the `volume_options` of the mount '/data' of docker_container is not supported when the provider is connected to Podman: " + podmanNoVolumeOptionsReason
+	}
+
+	tests := []struct {
+		name      string
+		mounts    []mount.Mount
+		wantError string
+	}{
+		{name: "no mounts"},
+		{name: "no volume options", mounts: volumeMount(nil)},
+		{name: "empty volume options", mounts: volumeMount(&mount.VolumeOptions{DriverConfig: &mount.Driver{}})},
+		{name: "the driver of Podman", mounts: volumeMount(&mount.VolumeOptions{DriverConfig: &mount.Driver{Name: "local"}})},
+		{name: "no_copy", mounts: volumeMount(&mount.VolumeOptions{NoCopy: true}), wantError: unsupported("no_copy")},
+		{name: "labels", mounts: volumeMount(&mount.VolumeOptions{Labels: map[string]string{"foo": "bar"}}), wantError: unsupported("labels")},
+		{name: "another driver", mounts: volumeMount(&mount.VolumeOptions{DriverConfig: &mount.Driver{Name: "nfs"}}), wantError: unsupported("driver_name")},
+		{
+			name:      "driver options",
+			mounts:    volumeMount(&mount.VolumeOptions{DriverConfig: &mount.Driver{Name: "local", Options: map[string]string{"type": "tmpfs"}}}),
+			wantError: unsupported("driver_options"),
+		},
+		{name: "subpath", mounts: volumeMount(&mount.VolumeOptions{Subpath: "sub"}), wantError: unsupported("subpath")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := podmanContainerUnsupportedMountSetting(test.mounts)
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected no error, got %q", err)
+			case test.wantError != "" && (err == nil || err.Error() != test.wantError):
+				t.Fatalf("expected the error %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
+func TestPodmanContainerUnsupportedPlannedMountSetting(t *testing.T) {
+	unsupported := func(setting string) string {
+		return "`" + setting + "` of the `volume_options` of the mount '/data' of docker_container is not supported when the provider is connected to Podman: " + podmanNoVolumeOptionsReason
+	}
+	planned := func(volumeOptions map[string]interface{}) map[string]interface{} {
+		values := map[string]interface{}{
+			"mounts.#":                         1,
+			"mounts.2635620190.target":         "/data",
+			"mounts.2635620190.type":           "volume",
+			"mounts.2635620190.source":         "tf-test",
+			"mounts.2635620190.read_only":      false,
+			"mounts.2635620190.bind_options.#": 0,
+		}
+		for key, value := range volumeOptions {
+			values["mounts.2635620190.volume_options."+key] = value
+		}
+
+		return values
+	}
+
+	tests := []struct {
+		name      string
+		values    map[string]interface{}
+		wantError string
+	}{
+		{name: "no mounts", values: map[string]interface{}{}},
+		{name: "no volume options", values: planned(map[string]interface{}{"#": 0})},
+		{
+			name: "settings Podman applies anyway",
+			values: planned(map[string]interface{}{
+				"#": 1, "0.no_copy": false, "0.driver_name": "local", "0.subpath": "", "0.labels.#": 0, "0.driver_options.%": 0,
+			}),
+		},
+		{name: "no_copy", values: planned(map[string]interface{}{"#": 1, "0.no_copy": true}), wantError: unsupported("no_copy")},
+		{
+			name:      "labels",
+			values:    planned(map[string]interface{}{"#": 1, "0.labels.#": 1, "0.labels.1217417766.label": "foo", "0.labels.1217417766.value": "bar"}),
+			wantError: unsupported("labels"),
+		},
+		{name: "another driver", values: planned(map[string]interface{}{"#": 1, "0.driver_name": "nfs"}), wantError: unsupported("driver_name")},
+		{name: "driver options", values: planned(map[string]interface{}{"#": 1, "0.driver_options.%": 1, "0.driver_options.type": "tmpfs"}), wantError: unsupported("driver_options")},
+		{name: "subpath", values: planned(map[string]interface{}{"#": 1, "0.subpath": "sub"}), wantError: unsupported("subpath")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			keys := make([]string, 0, len(test.values))
+			for key := range test.values {
+				keys = append(keys, key)
+			}
+			err := podmanContainerUnsupportedPlannedMountSetting(keys, func(key string) interface{} { return test.values[key] })
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected no error, got %q", err)
+			case test.wantError != "" && (err == nil || err.Error() != test.wantError):
+				t.Fatalf("expected the error %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
 func TestResourceDockerContainerCustomizeDiff_unsupportedOnPodman(t *testing.T) {
 	ctx := context.Background()
 	containerResource := resourceDockerContainer()
@@ -801,6 +949,36 @@ func TestResourceDockerContainerCustomizeDiff_unsupportedOnPodman(t *testing.T) 
 		{name: "another runtime on Podman", meta: podman, config: map[string]interface{}{"runtime": "runsc"}, wantError: "every container is run by the default runtime 'crun' of the engine"},
 		{name: "the default runtime on Podman", meta: podman, config: map[string]interface{}{"runtime": "crun"}},
 		{name: "another runtime on Docker", meta: docker, config: map[string]interface{}{"runtime": "runsc"}},
+		{
+			name: "link-local addresses of a network on Podman", meta: podman,
+			config:    map[string]interface{}{"networks_advanced": []interface{}{map[string]interface{}{"name": "tf-test", "link_local_ips": []interface{}{"169.254.10.10"}}}},
+			wantError: "`link_local_ips` of `networks_advanced` of docker_container is not supported when the provider is connected to Podman",
+		},
+		{
+			name: "link-local addresses of a network on Docker", meta: docker,
+			config: map[string]interface{}{"networks_advanced": []interface{}{map[string]interface{}{"name": "tf-test", "link_local_ips": []interface{}{"169.254.10.10"}}}},
+		},
+		{
+			name: "a network with aliases and addresses on Podman", meta: podman,
+			config: map[string]interface{}{"networks_advanced": []interface{}{map[string]interface{}{"name": "tf-test", "aliases": []interface{}{"tf-alias"}, "ipv4_address": "10.0.1.10"}}},
+		},
+		{
+			name: "volume options of a mount on Podman", meta: podman,
+			config: map[string]interface{}{"mounts": []interface{}{map[string]interface{}{
+				"target": "/data", "type": "volume", "source": "tf-test", "volume_options": []interface{}{map[string]interface{}{"no_copy": true}},
+			}}},
+			wantError: "`no_copy` of the `volume_options` of the mount '/data' of docker_container is not supported when the provider is connected to Podman",
+		},
+		{
+			name: "volume options of a mount on Docker", meta: docker,
+			config: map[string]interface{}{"mounts": []interface{}{map[string]interface{}{
+				"target": "/data", "type": "volume", "source": "tf-test", "volume_options": []interface{}{map[string]interface{}{"no_copy": true}},
+			}}},
+		},
+		{
+			name: "a mount without volume options on Podman", meta: podman,
+			config: map[string]interface{}{"mounts": []interface{}{map[string]interface{}{"target": "/data", "type": "volume", "source": "tf-test"}}},
+		},
 		{name: "a plain container on Podman", meta: podman, config: map[string]interface{}{}},
 	}
 
