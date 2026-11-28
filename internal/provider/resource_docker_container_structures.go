@@ -139,6 +139,72 @@ func connectedNetworksAdvanced(configured []interface{}, endpoints map[string]*n
 	return connected, len(connected) != len(configured)
 }
 
+// containerNetworkDataNames returns the names of the networks of the 'network_data' attribute.
+func containerNetworkDataNames(networkData interface{}) []string {
+	rawNetworks, _ := networkData.([]interface{})
+	names := make([]string, 0, len(rawNetworks))
+	for _, rawNetwork := range rawNetworks {
+		if networkSettings, ok := rawNetwork.(map[string]interface{}); ok {
+			if name, _ := networkSettings["network_name"].(string); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+
+	return names
+}
+
+// newlyConnectedNetworks returns the names of the networks a container was connected to outside of
+// Terraform, sorted: the networks of its endpoints which are not configured with 'networks_advanced'
+// and which the container was not attached to when it was read the last time (knownNetworks, the
+// names of 'network_data'). That leaves out the network of the 'network_mode' and whatever else the
+// engine attaches a container to on its own. Without known networks, as after an import, nothing
+// can be told apart. resolveNetwork returns the name and the ID of a network given by either of them.
+func newlyConnectedNetworks(configured []interface{}, knownNetworks []string, endpoints map[string]*network.EndpointSettings, resolveNetwork func(nameOrID string) (string, string, bool)) []string {
+	if len(knownNetworks) == 0 {
+		return nil
+	}
+
+	expected := make(map[string]struct{}, len(knownNetworks)+3*len(configured))
+	for _, name := range knownNetworks {
+		expected[name] = struct{}{}
+	}
+	for _, rawNetwork := range configured {
+		configuredNetwork, ok := rawNetwork.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		nameOrID, _ := configuredNetwork["name"].(string)
+		if nameOrID == "" {
+			continue
+		}
+		expected[nameOrID] = struct{}{}
+		if _, isEndpoint := endpoints[nameOrID]; isEndpoint || resolveNetwork == nil {
+			continue
+		}
+		if name, id, ok := resolveNetwork(nameOrID); ok {
+			expected[name] = struct{}{}
+			expected[id] = struct{}{}
+		}
+	}
+
+	connected := make([]string, 0)
+	for name, endpoint := range endpoints {
+		if _, ok := expected[name]; ok {
+			continue
+		}
+		if endpoint != nil && endpoint.NetworkID != "" {
+			if _, ok := expected[endpoint.NetworkID]; ok {
+				continue
+			}
+		}
+		connected = append(connected, name)
+	}
+	sort.Strings(connected)
+
+	return connected
+}
+
 func flattenContainerNetworksAdvanced(in map[string]*network.EndpointSettings) *schema.Set {
 	out := make([]interface{}, 0)
 	if len(in) == 0 {

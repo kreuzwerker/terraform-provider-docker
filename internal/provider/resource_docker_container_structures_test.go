@@ -614,3 +614,90 @@ func TestConnectedNetworksAdvanced(t *testing.T) {
 		})
 	}
 }
+
+func TestNewlyConnectedNetworks(t *testing.T) {
+	// the networks as they are known to the engine: name => ID
+	networks := map[string]string{"frontend": "id-frontend", "backend": "id-backend", "bridge": "id-bridge"}
+	resolveNetwork := func(nameOrID string) (string, string, bool) {
+		for name, id := range networks {
+			if nameOrID == name || nameOrID == id {
+				return name, id, true
+			}
+		}
+		return "", "", false
+	}
+	configured := func(names ...string) []interface{} {
+		configuredNetworks := make([]interface{}, 0, len(names))
+		for _, name := range names {
+			configuredNetworks = append(configuredNetworks, map[string]interface{}{"name": name})
+		}
+		return configuredNetworks
+	}
+	// Docker reports the ID of the network of an endpoint, Podman its name
+	dockerEndpoints := func(names ...string) map[string]*network.EndpointSettings {
+		endpoints := map[string]*network.EndpointSettings{}
+		for _, name := range names {
+			endpoints[name] = &network.EndpointSettings{NetworkID: networks[name]}
+		}
+		return endpoints
+	}
+	podmanEndpoints := func(names ...string) map[string]*network.EndpointSettings {
+		endpoints := map[string]*network.EndpointSettings{}
+		for _, name := range names {
+			endpoints[name] = &network.EndpointSettings{NetworkID: name}
+		}
+		return endpoints
+	}
+
+	tests := []struct {
+		name          string
+		configured    []interface{}
+		known         []string
+		endpoints     map[string]*network.EndpointSettings
+		withoutLookup bool
+		want          []string
+	}{
+		{name: "nothing connected on docker", configured: configured("frontend"), known: []string{"frontend"}, endpoints: dockerEndpoints("frontend"), want: []string{}},
+		{name: "nothing connected on podman", configured: configured("frontend"), known: []string{"frontend"}, endpoints: podmanEndpoints("frontend"), want: []string{}},
+		{name: "connected on docker", configured: configured("frontend"), known: []string{"frontend"}, endpoints: dockerEndpoints("frontend", "backend"), want: []string{"backend"}},
+		{name: "connected on podman", configured: configured("frontend"), known: []string{"frontend"}, endpoints: podmanEndpoints("frontend", "backend"), want: []string{"backend"}},
+		{name: "connected to several networks", configured: configured("frontend"), known: []string{"frontend"}, endpoints: dockerEndpoints("frontend", "bridge", "backend"), want: []string{"backend", "bridge"}},
+		{name: "connected without configured networks", configured: configured(), known: []string{"bridge"}, endpoints: dockerEndpoints("bridge", "backend"), want: []string{"backend"}},
+		{name: "the network of the network mode is known", configured: configured("backend"), known: []string{"frontend", "backend"}, endpoints: dockerEndpoints("frontend", "backend"), want: []string{}},
+		{name: "configured by id on docker", configured: configured("id-frontend"), known: []string{"bridge"}, endpoints: dockerEndpoints("frontend", "bridge"), want: []string{}},
+		{name: "configured by id on podman", configured: configured("id-frontend"), known: []string{"podman"}, endpoints: podmanEndpoints("frontend", "podman"), want: []string{}},
+		{name: "configured by id on podman without a lookup", configured: configured("id-frontend"), known: []string{"podman"}, endpoints: podmanEndpoints("frontend", "podman"), withoutLookup: true, want: []string{"frontend"}},
+		{name: "a network of the state stays in the state", configured: configured("frontend", "backend"), known: []string{"frontend"}, endpoints: dockerEndpoints("frontend", "backend"), want: []string{}},
+		{name: "an endpoint without settings", configured: configured("frontend"), known: []string{"frontend"}, endpoints: map[string]*network.EndpointSettings{"frontend": nil, "backend": nil}, want: []string{"backend"}},
+		{name: "no known networks", configured: configured("frontend"), endpoints: dockerEndpoints("frontend", "backend")},
+		{name: "disconnected only", configured: configured("frontend"), known: []string{"frontend", "backend"}, endpoints: dockerEndpoints("frontend"), want: []string{}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			lookup := resolveNetwork
+			if test.withoutLookup {
+				lookup = nil
+			}
+
+			if got := newlyConnectedNetworks(test.configured, test.known, test.endpoints, lookup); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("expected the newly connected networks %#v, got %#v", test.want, got)
+			}
+		})
+	}
+}
+
+func TestContainerNetworkDataNames(t *testing.T) {
+	networkData := []interface{}{
+		map[string]interface{}{"network_name": "frontend", "ip_address": "10.0.0.2"},
+		map[string]interface{}{"network_name": "", "ip_address": "10.0.1.2"},
+		map[string]interface{}{"network_name": "backend"},
+		nil,
+	}
+	if got, want := containerNetworkDataNames(networkData), []string{"frontend", "backend"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected the networks %#v, got %#v", want, got)
+	}
+	if got := containerNetworkDataNames(nil); len(got) != 0 {
+		t.Fatalf("expected no networks without network data, got %#v", got)
+	}
+}

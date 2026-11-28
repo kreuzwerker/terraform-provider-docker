@@ -443,6 +443,16 @@ func TestAccDockerIntegration_stackDrift(t *testing.T) {
 				map[string]plancheck.ResourceActionType{"docker_container.app": plancheck.ResourceActionReplace},
 				stackAppContainer,
 			),
+			// a container is connected to a network it is not configured for: it is replaced
+			repairStep(
+				func() {
+					if err := integrationClient(t).NetworkConnect(ctx, stackFrontendNetwork, stackDBContainer, nil); err != nil {
+						t.Fatalf("failed to connect the container %s to the network %s: %s", stackDBContainer, stackFrontendNetwork, err)
+					}
+				},
+				map[string]plancheck.ResourceActionType{"docker_container.db": plancheck.ResourceActionReplace},
+				stackDBContainer,
+			),
 			// a volume is deleted together with the container which uses it
 			repairStep(
 				func() {
