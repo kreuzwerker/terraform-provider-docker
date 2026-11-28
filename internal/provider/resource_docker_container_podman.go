@@ -633,6 +633,20 @@ func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectRe
 	}
 }
 
+// podmanContainerAttributesWithoutUpdate returns those of the given attributes which the endpoint
+// of Podman to update a container does not apply: it accepts the device limits and ignores them.
+func podmanContainerAttributesWithoutUpdate(attributes []string) []string {
+	ignored := make([]string, 0)
+	for _, attribute := range attributes {
+		switch attribute {
+		case "device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops":
+			ignored = append(ignored, attribute)
+		}
+	}
+
+	return ignored
+}
+
 // podmanMajorVersionAtLeast returns true if the given version of Podman is of the given major version
 // or a newer one. An unknown version is assumed to be new enough.
 func podmanMajorVersionAtLeast(podmanVersion string, major int) bool {
@@ -677,7 +691,8 @@ func podmanContainerUnsupportedSetting(gpus string, deviceRequests int, runtime 
 // resourceDockerContainerCustomizeDiff replaces a container if one of its limits is removed, which
 // an update cannot do, and adapts the plan of a container to Podman: it fails the plan for the
 // settings Podman would silently ignore and replaces a container instead of updating it in place
-// if the engine is a version of Podman without the endpoint to update a container.
+// if the engine is a version of Podman without the endpoint to update a container, or for the
+// settings this endpoint does not apply.
 func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
 	if err := forceNewForRemovedContainerLimits(d); err != nil {
 		return err
@@ -726,7 +741,10 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 		return err
 	}
 
-	if len(changed) == 0 || podmanSupportsContainerUpdate(podmanVersion) {
+	if podmanSupportsContainerUpdate(podmanVersion) {
+		changed = podmanContainerAttributesWithoutUpdate(changed)
+	}
+	if len(changed) == 0 {
 		return nil
 	}
 

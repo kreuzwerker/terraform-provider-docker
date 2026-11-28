@@ -810,8 +810,8 @@ func TestResourceDockerContainerCustomizeDiff_unsupportedOnPodman(t *testing.T) 
 }
 
 // TestResourceDockerContainerCustomizeDiff_throttleDevices checks that the change of a block of the
-// device limits replaces the container on a Podman without the update endpoint: the number of blocks
-// stays the same, so only the attributes of the block show the change.
+// device limits replaces the container on Podman: the number of blocks stays the same, so only
+// the attributes of the block show the change.
 func TestResourceDockerContainerCustomizeDiff_throttleDevices(t *testing.T) {
 	ctx := context.Background()
 	containerResource := resourceDockerContainer()
@@ -844,6 +844,10 @@ func TestResourceDockerContainerCustomizeDiff_throttleDevices(t *testing.T) {
 		}{
 			{name: "Podman without the update endpoint", meta: func(t *testing.T) *ProviderConfig { return newFakePodmanEngine(t).providerConfig(false) }, rate: 2097152, wantReplacement: true},
 			{name: "Podman without the update endpoint, nothing to update", meta: func(t *testing.T) *ProviderConfig { return newFakePodmanEngine(t).providerConfig(false) }, rate: 1048576},
+			// the update endpoint of Podman 5 accepts the device limits without applying them
+			{name: "Podman with the update endpoint", meta: func(t *testing.T) *ProviderConfig {
+				return newFakeEngine(t, "1.41", "Libpod/5.7.0 (linux)", strings.ReplaceAll(podmanVersionResponse, "4.9.3", "5.7.0")).providerConfig(false)
+			}, rate: 2097152, wantReplacement: true},
 			{name: "Docker", meta: func(t *testing.T) *ProviderConfig { return newFakeDockerEngine(t).providerConfig(false) }, rate: 2097152},
 		}
 
