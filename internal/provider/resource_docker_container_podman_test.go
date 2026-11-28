@@ -569,24 +569,29 @@ func TestPodmanContainerCreateWarnings(t *testing.T) {
 		"ulimit": []interface{}{
 			map[string]interface{}{"name": "nofile", "soft": 2000, "hard": 4000},
 		},
+		"cgroupns_mode": "host",
 	})
 
-	diags := podmanContainerCreateWarnings(d, podmanDefaultContainer())
+	diags := podmanContainerCreateWarnings(d, podmanDefaultContainer(), "private")
 	if len(diags) != 1 || diags[0].Severity != diag.Warning {
 		t.Fatalf("expected one warning, got %#v", diags)
 	}
-	if want := `Podman did not apply the following settings of the container 'tf-test': domainname, ulimit "nofile"`; diags[0].Detail != want {
+	if want := `Podman did not apply the following settings of the container 'tf-test': domainname, ulimit "nofile", cgroupns_mode (the container has the mode 'private')`; diags[0].Detail != want {
 		t.Fatalf("expected the detail %q, got %q", want, diags[0].Detail)
 	}
 
 	applied := podmanDefaultContainer()
 	applied.Config.Domainname = "example.org"
 	applied.HostConfig.Ulimits = []*units.Ulimit{{Name: "RLIMIT_NOFILE", Soft: 2000, Hard: 4000}} //nolint:staticcheck
-	if diags := podmanContainerCreateWarnings(d, applied); len(diags) != 0 {
+	if diags := podmanContainerCreateWarnings(d, applied, "host"); len(diags) != 0 {
 		t.Fatalf("expected no warnings, got %#v", diags)
 	}
+	// the mode of the cgroup namespace could not be read
+	if diags := podmanContainerCreateWarnings(d, applied, ""); len(diags) != 0 {
+		t.Fatalf("expected no warnings for an unknown cgroup namespace mode, got %#v", diags)
+	}
 
-	if diags := podmanContainerCreateWarnings(testContainerResourceData(t, map[string]interface{}{}), podmanDefaultContainer()); len(diags) != 0 {
+	if diags := podmanContainerCreateWarnings(testContainerResourceData(t, map[string]interface{}{}), podmanDefaultContainer(), "private"); len(diags) != 0 {
 		t.Fatalf("expected no warnings for a default container, got %#v", diags)
 	}
 }

@@ -154,6 +154,38 @@ func TestPodmanImageManifestDigest(t *testing.T) {
 	})
 }
 
+func TestPodmanContainerCgroupnsMode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Should read the mode from the libpod API", func(t *testing.T) {
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"Id":"ca57135ed024","HostConfig":{"CgroupMode":"private","Cgroups":"default"}}`))
+		})
+		_, dockerClient := engine.client(t)
+
+		mode, err := podmanContainerCgroupnsMode(ctx, dockerClient, "4.9.3", "ca57135ed024")
+		if err != nil {
+			t.Fatalf("expected no error, got %s", err)
+		}
+		if mode != "private" {
+			t.Fatalf("expected the mode 'private', got '%s'", mode)
+		}
+		assertRequests(t, engine.recordedRequests(), "GET /v4.9.3/libpod/containers/ca57135ed024/json")
+	})
+
+	t.Run("Should return the message of an API error", func(t *testing.T) {
+		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"cause":"no such container","message":"no container with name or ID \"ca57135ed024\" found: no such container","response":404}`))
+		})
+		_, dockerClient := engine.client(t)
+
+		if _, err := podmanContainerCgroupnsMode(ctx, dockerClient, "4.9.3", "ca57135ed024"); err == nil || !strings.Contains(err.Error(), "(status 404)") {
+			t.Fatalf("expected the error of the API, got %v", err)
+		}
+	})
+}
+
 func TestPreferredImageDigest(t *testing.T) {
 	ctx := context.Background()
 	multipleDigests := &image.Summary{

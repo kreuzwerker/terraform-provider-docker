@@ -663,7 +663,15 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 		if err != nil {
 			log.Printf("[WARN] failed to inspect the created container '%s': %s", retContainer.ID, err)
 		} else {
-			diags = append(diags, podmanContainerCreateWarnings(d, createdContainer)...)
+			// the mode of the cgroup namespace is only reported by the native API of Podman
+			cgroupnsMode := ""
+			if d.Get("cgroupns_mode").(string) != "" {
+				cgroupnsMode, err = podmanContainerCgroupnsMode(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), retContainer.ID)
+				if err != nil {
+					log.Printf("[WARN] failed to read the cgroup namespace mode of the created container '%s': %s", retContainer.ID, err)
+				}
+			}
+			diags = append(diags, podmanContainerCreateWarnings(d, createdContainer, cgroupnsMode)...)
 		}
 	}
 
