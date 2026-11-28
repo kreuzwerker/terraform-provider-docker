@@ -1253,3 +1253,29 @@ func TestResourceDockerContainerCustomizeDiff_removedLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadCopyUIDGID(t *testing.T) {
+	tests := []struct {
+		name   string
+		owner  string
+		group  string
+		podman bool
+		want   bool
+	}{
+		{name: "no owner on Docker"},
+		{name: "an owner on Docker", owner: "1000", want: true},
+		{name: "a group on Docker", group: "users", want: true},
+		{name: "no owner on Podman", podman: true},
+		// Podman keeps the owner of the archive without the option
+		{name: "an owner on Podman", owner: "1000", podman: true},
+		{name: "an owner and a group on Podman", owner: "1000", group: "users", podman: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := uploadCopyUIDGID(test.owner, test.group, test.podman); got != test.want {
+				t.Fatalf("expected %t, got %t", test.want, got)
+			}
+		})
+	}
+}

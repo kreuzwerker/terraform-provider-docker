@@ -838,6 +838,68 @@ func TestAccDockerContainer_uploadPermission(t *testing.T) {
 	})
 }
 
+// TestAccDockerContainer_uploadOwner checks that an uploaded file belongs to the configured owner and group.
+func TestAccDockerContainer_uploadOwner(t *testing.T) {
+	var c container.InspectResponse
+	ctx := context.Background()
+
+	testCheck := func(*terraform.State) error {
+		client, err := testAccProvider.Meta().(*ProviderConfig).MakeClient(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create Docker client: %w", err)
+		}
+
+		// the owner is checked inside the container: Podman does not report it in a downloaded archive
+		exec, err := client.ContainerExecCreate(ctx, c.ID, container.ExecOptions{
+			Cmd: []string{"sh", "-c", `test "$(stat -c %u:%g /terraform/test.txt)" = 1000:1001`},
+		})
+		if err != nil {
+			return fmt.Errorf("Unable to create a exec instance on container: %s", err)
+		}
+
+		// Podman refuses to start an exec instance without an attached stream unless it is detached
+		if err := client.ContainerExecStart(ctx, exec.ID, container.ExecStartOptions{Detach: testAccIsPodman(t)}); err != nil {
+			return fmt.Errorf("Unable to run exec a instance on container: %s", err)
+		}
+
+		// a detached exec instance is still running when the start call returns
+		execDeadline := time.Now().Add(30 * time.Second)
+		for {
+			execInspect, err := client.ContainerExecInspect(ctx, exec.ID)
+			if err != nil {
+				return fmt.Errorf("Unable to inspect the exec instance on container: %s", err)
+			}
+			if !execInspect.Running {
+				if execInspect.ExitCode != 0 {
+					return fmt.Errorf("File ownership is incorrect: expected 1000:1001")
+				}
+				return nil
+			}
+			if time.Now().After(execDeadline) {
+				return fmt.Errorf("exec instance on container is still running after 30 seconds")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUploadConfigOwner"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.0.owner", "1000"),
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.0.group", "1001"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerContainer_uploadSource(t *testing.T) {
 	var c container.InspectResponse
 	ctx := context.Background()

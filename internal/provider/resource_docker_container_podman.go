@@ -422,6 +422,18 @@ func podmanContainerDevices(configured, reported []container.DeviceMapping) []co
 	return devices
 }
 
+// uploadCopyUIDGID returns the option of an upload which makes the engine take the owner and the
+// group of a file from the archive. Docker does so if it is set and gives the file to root otherwise.
+// The Docker compatible API of Podman reads the option the other way round: it keeps the owner and
+// the group of the archive without the option and gives the file to the user of the container with it.
+func uploadCopyUIDGID(owner string, group string, podman bool) bool {
+	if podman {
+		return false
+	}
+
+	return owner != "" || group != ""
+}
+
 // mountOptions splits comma separated mount options.
 func mountOptions(options string) []string {
 	result := make([]string, 0)
