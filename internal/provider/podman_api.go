@@ -176,6 +176,26 @@ func podmanImageManifestDigest(ctx context.Context, dockerClient *client.Client,
 	return inspect.Digest, nil
 }
 
+// podmanContainerCgroupnsMode returns the mode of the cgroup namespace of a container, e.g. 'host'
+// or 'private'. The Docker compatible API of Podman does not report it.
+func podmanContainerCgroupnsMode(ctx context.Context, dockerClient *client.Client, podmanVersion string, containerID string) (string, error) {
+	body, err := podmanLibpodRequest(ctx, dockerClient, podmanVersion, http.MethodGet, "/containers/"+containerID+"/json", nil)
+	if err != nil {
+		return "", err
+	}
+
+	var inspect struct {
+		HostConfig struct {
+			CgroupMode string `json:"CgroupMode"`
+		} `json:"HostConfig"`
+	}
+	if err := json.Unmarshal(body, &inspect); err != nil {
+		return "", fmt.Errorf("error parsing Podman container inspect response: %w", err)
+	}
+
+	return inspect.HostConfig.CgroupMode, nil
+}
+
 // podmanUntagImage removes a single tag from an image without removing the image itself.
 func podmanUntagImage(ctx context.Context, dockerClient *client.Client, podmanVersion string, imageID string, repository string, tag string) error {
 	query := url.Values{}

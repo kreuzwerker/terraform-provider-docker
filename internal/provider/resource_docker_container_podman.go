@@ -522,7 +522,9 @@ func podmanNetworksContain(networks map[string]*network.EndpointSettings, nameOr
 
 // podmanContainerCreateWarnings returns the warnings for the settings of a container which Podman
 // accepted but did not apply. They are kept in the state as configured, so they do not cause a diff.
-func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectResponse) diag.Diagnostics {
+// cgroupnsMode is the mode of the cgroup namespace of the container, which is not part of the given
+// response of the Docker compatible API. It is not checked if it is empty.
+func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectResponse, cgroupnsMode string) diag.Diagnostics {
 	if c.ContainerJSONBase == nil || c.HostConfig == nil || c.Config == nil { //nolint:staticcheck
 		return nil
 	}
@@ -533,6 +535,9 @@ func podmanContainerCreateWarnings(d *schema.ResourceData, c container.InspectRe
 	}
 	for _, name := range podmanUnappliedUlimits(ulimitsToDockerUlimits(d.Get("ulimit").(*schema.Set)), c.HostConfig.Ulimits) {
 		ignored = append(ignored, "ulimit "+strconv.Quote(name))
+	}
+	if configuredCgroupnsMode := d.Get("cgroupns_mode").(string); configuredCgroupnsMode != "" && cgroupnsMode != "" && cgroupnsMode != configuredCgroupnsMode {
+		ignored = append(ignored, fmt.Sprintf("cgroupns_mode (the container has the mode '%s')", cgroupnsMode))
 	}
 	if len(ignored) == 0 {
 		return nil
