@@ -550,9 +550,22 @@ func podmanMountPointMatches(configured mount.Mount, mountPoint container.MountP
 	return true
 }
 
+const (
+	// podmanSlirp4netnsNetworkMode and podmanPastaNetworkMode are the network modes of Podman which
+	// connect a container to the network of the host without privileges. Both take options,
+	// like 'slirp4netns:mtu=1400' or 'pasta:--mtu,1400', which Podman does not report.
+	podmanSlirp4netnsNetworkMode = "slirp4netns"
+	podmanPastaNetworkMode       = "pasta"
+	// podmanPrivateNetworkMode is the network mode of Podman which gives a container the default
+	// network of the engine. It is reported as what it stands for: 'bridge' for a rootful container
+	// and 'slirp4netns' or 'pasta' for a rootless one.
+	podmanPrivateNetworkMode = "private"
+)
+
 // podmanContainerNetworkMode returns the network mode for the state. Podman reports 'bridge' for
 // every container which is attached to a network, also if the network mode is the name of a
-// user-defined network or 'default', and the ID of the container instead of its name for 'container:<name>'.
+// user-defined network or 'default', the ID of the container instead of its name for 'container:<name>',
+// the modes 'slirp4netns' and 'pasta' without their options and what 'private' stands for instead of it.
 // The configured mode is kept in these cases, as long as the container is attached to that network.
 func podmanContainerNetworkMode(configured string, reported string, networks map[string]*network.EndpointSettings, lookups podmanContainerLookups) string {
 	if configured == "" || configured == reported {
@@ -569,9 +582,14 @@ func podmanContainerNetworkMode(configured string, reported string, networks map
 		if containerID := lookups.containerID(configuredMode.ConnectedContainer()); containerID != "" && containerID == reportedMode.ConnectedContainer() {
 			return configured
 		}
+	case reported == podmanSlirp4netnsNetworkMode || reported == podmanPastaNetworkMode:
+		if configured == podmanPrivateNetworkMode || strings.HasPrefix(configured, reported+":") {
+			return configured
+		}
+		return reported
 	case reported != "bridge":
 		return reported
-	case configuredMode.IsDefault():
+	case configuredMode.IsDefault() || configured == podmanPrivateNetworkMode:
 		return configured
 	case configuredMode.IsUserDefined():
 		if podmanNetworksContain(networks, configured) {
