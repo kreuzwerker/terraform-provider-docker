@@ -856,8 +856,13 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 		// if we do not need to start the container (must_run is false), we simply do not set the ports with the empty value
 		// That way we can mitigate the bug from https://github.com/kreuzwerker/terraform-provider-docker/issues/77
 		if container.State.Running || d.Get("must_run").(bool) {
-			if _, ok := d.GetOk("ports"); ok {
-				if err := d.Set("ports", flattenContainerPorts(container.NetworkSettings.Ports)); err != nil {
+			if configuredPorts, ok := d.GetOk("ports"); ok {
+				ports := flattenContainerPorts(container.NetworkSettings.Ports)
+				// the ports which are only published by 'publish_all_ports' are not part of 'ports'
+				if container.HostConfig != nil && container.HostConfig.PublishAllPorts {
+					ports = configuredContainerPorts(configuredPorts.([]interface{}), ports)
+				}
+				if err := d.Set("ports", ports); err != nil {
 					log.Printf("[WARN] failed to set ports from API: %s", err)
 				}
 			}

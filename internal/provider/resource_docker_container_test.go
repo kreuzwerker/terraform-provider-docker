@@ -1380,6 +1380,43 @@ func TestAccDockerContainer_port(t *testing.T) {
 	})
 }
 
+// TestAccDockerContainer_publishAllPortsWithPorts checks that the ports which are only published
+// because of 'publish_all_ports' do not cause a diff of the configured 'ports'.
+func TestAccDockerContainer_publishAllPortsWithPorts(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		// QF1008: could remove embedded field "NetworkSettingsBase" from selector
+		portMap := c.NetworkSettings.NetworkSettingsBase.Ports //nolint:staticcheck
+		if len(portMap["80/tcp"]) == 0 {
+			return fmt.Errorf("Expected the exposed port 80 to be published, but got %v", portMap)
+		}
+		if len(portMap["8080/tcp"]) != 1 || portMap["8080/tcp"][0].HostPort != "18584" {
+			return fmt.Errorf("Expected port 8080 to be published on the host port 18584, but got %v", portMap["8080/tcp"])
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPublishAllPortsWithPortsConfig"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "publish_all_ports", "true"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.0.internal", "8080"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.0.external", "18584"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerContainer_multiple_ports(t *testing.T) {
 	var c container.InspectResponse
 
