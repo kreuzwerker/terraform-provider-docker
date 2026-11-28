@@ -1991,6 +1991,40 @@ func TestAccDockerContainer_noDriftRuntime(t *testing.T) {
 	})
 }
 
+// TestAccDockerContainer_portsPublishedTwice checks that ports which are not listed in the order
+// the engine reports them in, with one container port published twice, do not cause a diff.
+func TestAccDockerContainer_portsPublishedTwice(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		// QF1008: could remove embedded field "NetworkSettingsBase" from selector
+		portMap := c.NetworkSettings.NetworkSettingsBase.Ports //nolint:staticcheck
+		if len(portMap["80/tcp"]) != 2 {
+			return fmt.Errorf("Expected 2 bindings on port 80, but got %v", portMap["80/tcp"])
+		}
+		if len(portMap["81/tcp"]) != 1 || portMap["81/tcp"][0].HostPort != "18583" {
+			return fmt.Errorf("Expected port 81 to be published on the host port 18583, but got %v", portMap["81/tcp"])
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPortsPublishedTwiceConfig"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.#", "3"),
+				),
+			},
+		},
+	})
+}
+
 // TestAccDockerContainer_noDriftNetwork checks that the network modes, the networks
 // and the published ports of a container do not cause a diff.
 func TestAccDockerContainer_noDriftNetwork(t *testing.T) {

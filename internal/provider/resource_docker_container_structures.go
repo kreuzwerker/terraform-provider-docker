@@ -2,6 +2,7 @@ package provider
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strconv"
@@ -59,6 +60,65 @@ func flattenContainerPorts(in nat.PortMap) []interface{} {
 		}
 	}
 	return out
+}
+
+// containerPortKey identifies the container side of a published port.
+func containerPortKey(port map[string]interface{}) string {
+	return fmt.Sprintf("%v/%v", port["internal"], port["protocol"])
+}
+
+// containerPortsEquivalent returns true if both lists publish the same ports, in whatever order.
+// The engine reports the ports sorted by the container port, which is not the order of the
+// configuration. A port without a host port, which is left to the engine, matches any host port.
+func containerPortsEquivalent(oldPorts []interface{}, newPorts []interface{}) bool {
+	if len(oldPorts) != len(newPorts) {
+		return false
+	}
+
+	remaining := make([]map[string]interface{}, 0, len(oldPorts))
+	for _, rawPort := range oldPorts {
+		port, ok := rawPort.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		remaining = append(remaining, port)
+	}
+	take := func(matches func(oldPort map[string]interface{}) bool) bool {
+		for i, oldPort := range remaining {
+			if matches(oldPort) {
+				remaining = append(remaining[:i], remaining[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+
+	// the ports with a host port first, so a port without one does not take their counterpart
+	withoutHostPort := make([]map[string]interface{}, 0)
+	for _, rawPort := range newPorts {
+		newPort, ok := rawPort.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		if external, _ := newPort["external"].(int); external == 0 {
+			withoutHostPort = append(withoutHostPort, newPort)
+			continue
+		}
+		if !take(func(oldPort map[string]interface{}) bool {
+			return containerPortKey(oldPort) == containerPortKey(newPort) && oldPort["external"] == newPort["external"] && oldPort["ip"] == newPort["ip"]
+		}) {
+			return false
+		}
+	}
+	for _, newPort := range withoutHostPort {
+		if !take(func(oldPort map[string]interface{}) bool {
+			return containerPortKey(oldPort) == containerPortKey(newPort) && oldPort["ip"] == newPort["ip"]
+		}) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func flattenContainerNetworks(in *container.NetworkSettings) []interface{} {

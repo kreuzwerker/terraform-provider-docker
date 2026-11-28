@@ -1258,6 +1258,10 @@ func suppressIfPortsDidNotChangeForMigrationV0ToV1() schema.SchemaDiffSuppressFu
 			return false
 		}
 		log.Printf("[DEBUG] suppress diff ports: old and new have same length")
+		// the same ports in another order, e.g. one container port which is published several times
+		if containerPortsEquivalent(portsOld, portsNew) {
+			return true
+		}
 
 		for _, portOld := range portsOld {
 			portOldMapped := portOld.(map[string]interface{})
