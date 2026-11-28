@@ -1202,6 +1202,36 @@ func TestAccDockerContainer_device(t *testing.T) {
 	})
 }
 
+// TestAccDockerContainer_hostIPv6 checks that an extra host with an IPv6 address does not cause a diff.
+func TestAccDockerContainer_hostIPv6(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		extraHosts := strings.Join(c.HostConfig.ExtraHosts, " ")
+		if !strings.Contains(extraHosts, "testhost6:fd00::7") || !strings.Contains(extraHosts, "testhost:10.0.1.0") {
+			return fmt.Errorf("Container doesn't have the correct extra hosts: %q", c.HostConfig.ExtraHosts)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerHostIPv6Config"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "host.#", "2"),
+					resource.TestCheckTypeSetElemNestedAttrs("docker_container.foo", "host.*", map[string]string{"host": "testhost6", "ip": "fd00::7"}),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerContainer_port_internal(t *testing.T) {
 	var c container.InspectResponse
 

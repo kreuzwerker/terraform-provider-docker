@@ -732,10 +732,11 @@ func getDockerContainerMounts(container container.InspectResponse) []map[string]
 func flattenExtraHosts(in []string) []interface{} {
 	extraHosts := make([]interface{}, len(in))
 	for i, extraHost := range in {
-		extraHostSplit := strings.Split(extraHost, ":")
+		// only the first colon separates the host from its address, an IPv6 address has more of them
+		host, ip, _ := strings.Cut(extraHost, ":")
 		extraHosts[i] = map[string]interface{}{
-			"host": extraHostSplit[0],
-			"ip":   extraHostSplit[1],
+			"host": host,
+			"ip":   ip,
 		}
 	}
 

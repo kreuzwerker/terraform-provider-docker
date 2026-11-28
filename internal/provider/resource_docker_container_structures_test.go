@@ -100,6 +100,19 @@ func TestVolumeSetToDockerVolumes_HostPathPrecedence(t *testing.T) {
 	}
 }
 
+func TestFlattenExtraHosts(t *testing.T) {
+	got := flattenExtraHosts([]string{"testhost:10.0.1.0", "testhost6:fd00::7", "gateway:host-gateway", "broken"})
+	want := []interface{}{
+		map[string]interface{}{"host": "testhost", "ip": "10.0.1.0"},
+		map[string]interface{}{"host": "testhost6", "ip": "fd00::7"},
+		map[string]interface{}{"host": "gateway", "ip": "host-gateway"},
+		map[string]interface{}{"host": "broken", "ip": ""},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected the extra hosts %#v, got %#v", want, got)
+	}
+}
+
 func TestContainerLogOptsForState(t *testing.T) {
 	containerLogOpts := map[string]string{
 		"max-size": "100m",
