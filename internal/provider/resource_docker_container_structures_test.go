@@ -439,6 +439,41 @@ func TestExpandContainerMounts(t *testing.T) {
 	}
 }
 
+// TestExpandContainerMounts_emptyOptionBlocks checks that the options of a mount may be an empty
+// block, which is nil in the set of the mounts.
+func TestExpandContainerMounts_emptyOptionBlocks(t *testing.T) {
+	hash := func(interface{}) int { return 0 }
+	for _, mountType := range []mount.Type{mount.TypeBind, mount.TypeVolume, mount.TypeTmpfs} {
+		t.Run(string(mountType), func(t *testing.T) {
+			mounts := expandContainerMounts(schema.NewSet(hash, []interface{}{map[string]interface{}{
+				"type":           string(mountType),
+				"source":         "tftest-source",
+				"target":         "/target",
+				"bind_options":   []interface{}{nil},
+				"volume_options": []interface{}{nil},
+				"tmpfs_options":  []interface{}{nil},
+			}}))
+			if len(mounts) != 1 {
+				t.Fatalf("expected 1 mount, got %#v", mounts)
+			}
+
+			m := mounts[0]
+			if m.Type != mountType || m.Target != "/target" {
+				t.Fatalf("unexpected mount: %#v", m)
+			}
+			if (mountType == mount.TypeBind) != (m.BindOptions != nil && *m.BindOptions == mount.BindOptions{}) {
+				t.Errorf("expected empty bind options for a bind mount only, got %#v", m.BindOptions)
+			}
+			if (mountType == mount.TypeVolume) != (m.VolumeOptions != nil && m.VolumeOptions.DriverConfig == nil && !m.VolumeOptions.NoCopy) {
+				t.Errorf("expected empty volume options for a volume mount only, got %#v", m.VolumeOptions)
+			}
+			if (mountType == mount.TypeTmpfs) != (m.TmpfsOptions != nil && m.TmpfsOptions.SizeBytes == 0 && m.TmpfsOptions.Mode == 0) {
+				t.Errorf("expected empty tmpfs options for a tmpfs mount only, got %#v", m.TmpfsOptions)
+			}
+		})
+	}
+}
+
 func TestContainerCapabilitiesForState(t *testing.T) {
 	tests := []struct {
 		name           string

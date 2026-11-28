@@ -466,7 +466,11 @@ func expandContainerMounts(mounts *schema.Set) []mount.Mount {
 				if len(value.([]interface{})) > 0 {
 					mountInstance.BindOptions = &mount.BindOptions{}
 					for _, rawBindOptions := range value.([]interface{}) {
-						rawBindOptions := rawBindOptions.(map[string]interface{})
+						// an empty block is nil
+						rawBindOptions, ok := rawBindOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
 						if value, ok := rawBindOptions["propagation"]; ok {
 							mountInstance.BindOptions.Propagation = mount.Propagation(value.(string))
 						}
@@ -478,7 +482,11 @@ func expandContainerMounts(mounts *schema.Set) []mount.Mount {
 				if len(value.([]interface{})) > 0 {
 					mountInstance.VolumeOptions = &mount.VolumeOptions{}
 					for _, rawVolumeOptions := range value.([]interface{}) {
-						rawVolumeOptions := rawVolumeOptions.(map[string]interface{})
+						// an empty block is nil
+						rawVolumeOptions, ok := rawVolumeOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
 						if value, ok := rawVolumeOptions["no_copy"]; ok {
 							mountInstance.VolumeOptions.NoCopy = value.(bool)
 						}
@@ -509,7 +517,11 @@ func expandContainerMounts(mounts *schema.Set) []mount.Mount {
 				if len(value.([]interface{})) > 0 {
 					mountInstance.TmpfsOptions = &mount.TmpfsOptions{}
 					for _, rawTmpfsOptions := range value.([]interface{}) {
-						rawTmpfsOptions := rawTmpfsOptions.(map[string]interface{})
+						// an empty block is nil
+						rawTmpfsOptions, ok := rawTmpfsOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
 						if value, ok := rawTmpfsOptions["size_bytes"]; ok {
 							mountInstance.TmpfsOptions.SizeBytes = (int64)(value.(int))
 						}
