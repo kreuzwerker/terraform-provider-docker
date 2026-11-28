@@ -989,3 +989,75 @@ func TestPodmanContainerForState_logDriver(t *testing.T) {
 		}
 	}
 }
+
+// TestResourceDockerContainerCustomizeDiff_removedLimits checks that a container is replaced if a
+// limit is removed: the engines do not reset a limit when a container is updated.
+func TestResourceDockerContainerCustomizeDiff_removedLimits(t *testing.T) {
+	ctx := context.Background()
+	containerResource := resourceDockerContainer()
+	throttleDeviceHash := schema.HashResource(containerResource.Schema["device_read_bps"].Elem.(*schema.Resource))(map[string]interface{}{"path": "/dev/vda", "rate": 1048576})
+
+	state := &terraform.InstanceState{
+		ID: "ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641",
+		Attributes: map[string]string{
+			"id":                 "ca57135ed024889f6237ebf5b3331c1e4b8316225f5efb4d09c4fdb262c53641",
+			"name":               "tf-test",
+			"image":              "busybox:1.35.0",
+			"restart":            "no",
+			"network_mode":       "bridge",
+			"memory":             "256",
+			"memory_reservation": "128",
+			"cpu_shares":         "512",
+			"cpu_set":            "0-1",
+			"device_read_bps.#":  "1",
+			fmt.Sprintf("device_read_bps.%d.path", throttleDeviceHash): "/dev/vda",
+			fmt.Sprintf("device_read_bps.%d.rate", throttleDeviceHash): "1048576",
+		},
+	}
+	configured := func(without string, changed map[string]interface{}) map[string]interface{} {
+		config := map[string]interface{}{
+			"name": "tf-test", "image": "busybox:1.35.0", "memory": 256, "memory_reservation": 128, "cpu_shares": 512, "cpu_set": "0-1",
+			"device_read_bps": []interface{}{map[string]interface{}{"path": "/dev/vda", "rate": 1048576}},
+		}
+		delete(config, without)
+		for key, value := range changed {
+			config[key] = value
+		}
+		return config
+	}
+	// Podman 5 and Docker update a container in place
+	engines := map[string]func(t *testing.T) *ProviderConfig{
+		"Docker": func(t *testing.T) *ProviderConfig { return newFakeDockerEngine(t).providerConfig(false) },
+		"Podman 5": func(t *testing.T) *ProviderConfig {
+			return newFakeEngine(t, "1.41", "Libpod/5.7.0 (linux)", strings.ReplaceAll(podmanVersionResponse, "4.9.3", "5.7.0")).providerConfig(false)
+		},
+	}
+
+	for engine, meta := range engines {
+		for attribute, diffKey := range map[string]string{
+			"memory": "memory", "memory_reservation": "memory_reservation", "cpu_shares": "cpu_shares", "cpu_set": "cpu_set", "device_read_bps": "device_read_bps.#",
+		} {
+			t.Run(engine+"/"+attribute+" removed", func(t *testing.T) {
+				diff, err := containerResource.Diff(ctx, state, terraform.NewResourceConfigRaw(configured(attribute, nil)), meta(t))
+				if err != nil {
+					t.Fatalf("failed to diff the container: %s", err)
+				}
+				if diff == nil || diff.Attributes[diffKey] == nil || !diff.Attributes[diffKey].RequiresNew {
+					t.Fatalf("expected the removal of %s to replace the container, got %#v", attribute, diff)
+				}
+			})
+		}
+
+		t.Run(engine+"/limits changed", func(t *testing.T) {
+			diff, err := containerResource.Diff(ctx, state, terraform.NewResourceConfigRaw(configured("", map[string]interface{}{"memory": 512, "cpu_shares": 256, "cpu_set": "0"})), meta(t))
+			if err != nil {
+				t.Fatalf("failed to diff the container: %s", err)
+			}
+			for _, attribute := range []string{"memory", "cpu_shares", "cpu_set"} {
+				if diff == nil || diff.Attributes[attribute] == nil || diff.Attributes[attribute].RequiresNew {
+					t.Fatalf("expected the change of %s to update the container in place, got %#v", attribute, diff)
+				}
+			}
+		})
+	}
+}
