@@ -140,6 +140,95 @@ func TestContainerLogOptsForState(t *testing.T) {
 	}
 }
 
+func testContainerPort(internal int, external int, ip string, protocol string) interface{} {
+	return map[string]interface{}{"internal": internal, "external": external, "ip": ip, "protocol": protocol}
+}
+
+func TestContainerPortsEquivalent(t *testing.T) {
+	tests := []struct {
+		name     string
+		oldPorts []interface{}
+		newPorts []interface{}
+		want     bool
+	}{
+		{name: "no ports", want: true},
+		{
+			name:     "the same order",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "another order",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(81, 8081, "0.0.0.0", "tcp"), testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "a container port published twice in another order",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(80, 8081, "127.0.0.1", "tcp"), testContainerPort(81, 8082, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(81, 8082, "0.0.0.0", "tcp"), testContainerPort(80, 8081, "127.0.0.1", "tcp"), testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "tcp and udp of one port in another order",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(80, 8080, "0.0.0.0", "udp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "udp"), testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "a host port left to the engine",
+			oldPorts: []interface{}{testContainerPort(80, 32768, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(81, 8081, "0.0.0.0", "tcp"), testContainerPort(80, 0, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "a host port left to the engine next to a fixed one of the same container port",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(80, 32768, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 0, "0.0.0.0", "tcp"), testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			want:     true,
+		},
+		{
+			name:     "another host port",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8081, "0.0.0.0", "tcp")},
+		},
+		{
+			name:     "another host address",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "127.0.0.1", "tcp")},
+		},
+		{
+			name:     "another protocol",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "udp")},
+		},
+		{
+			name:     "another container port",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(81, 8080, "0.0.0.0", "tcp")},
+		},
+		{
+			name:     "a port twice instead of two ports",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+		},
+		{
+			name:     "a removed port",
+			oldPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp"), testContainerPort(81, 8081, "0.0.0.0", "tcp")},
+			newPorts: []interface{}{testContainerPort(80, 8080, "0.0.0.0", "tcp")},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := containerPortsEquivalent(test.oldPorts, test.newPorts); got != test.want {
+				t.Fatalf("expected %t, got %t", test.want, got)
+			}
+		})
+	}
+}
+
 func TestFlattenDevices(t *testing.T) {
 	singleDeviceMappings := []container.DeviceMapping{
 		{
