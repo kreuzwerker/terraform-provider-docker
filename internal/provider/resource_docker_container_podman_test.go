@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
@@ -859,5 +860,64 @@ func TestResourceDockerContainerCustomizeDiff_throttleDevices(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPodmanContainerHealthcheck(t *testing.T) {
+	// what Podman reports for a healthcheck which only has a test
+	podmanDefaults := container.HealthConfig{Test: []string{"CMD", "true"}, Interval: 30 * time.Second, Timeout: 30 * time.Second, Retries: 3}
+
+	tests := []struct {
+		name       string
+		configured map[string]interface{}
+		reported   container.HealthConfig
+		want       container.HealthConfig
+	}{
+		{
+			name:       "settings which are left at zero keep the zero",
+			configured: map[string]interface{}{"interval": "0s", "timeout": "0s", "start_period": "0s", "start_interval": "0s", "retries": 0},
+			reported:   podmanDefaults,
+			want:       container.HealthConfig{Test: []string{"CMD", "true"}},
+		},
+		{
+			name:       "configured settings are reported by the engine",
+			configured: map[string]interface{}{"interval": "40s", "timeout": "5s", "start_period": "2s", "start_interval": "1s", "retries": 4},
+			reported:   container.HealthConfig{Test: []string{"CMD", "true"}, Interval: 40 * time.Second, Timeout: 5 * time.Second, StartPeriod: 2 * time.Second, StartInterval: time.Second, Retries: 4},
+			want:       container.HealthConfig{Test: []string{"CMD", "true"}, Interval: 40 * time.Second, Timeout: 5 * time.Second, StartPeriod: 2 * time.Second, StartInterval: time.Second, Retries: 4},
+		},
+		{
+			name:       "a configured setting which differs is a drift",
+			configured: map[string]interface{}{"interval": "40s", "timeout": "0s", "start_period": "0s", "start_interval": "0s", "retries": 4},
+			reported:   container.HealthConfig{Test: []string{"CMD", "false"}, Interval: time.Minute, Timeout: 30 * time.Second, Retries: 5},
+			want:       container.HealthConfig{Test: []string{"CMD", "false"}, Interval: time.Minute, Retries: 5},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := podmanContainerHealthcheck(test.configured, test.reported); !reflect.DeepEqual(*got, test.want) {
+				t.Fatalf("expected the healthcheck %#v, got %#v", test.want, *got)
+			}
+		})
+	}
+
+	// the healthcheck of the state is used as a whole
+	d := testContainerResourceData(t, map[string]interface{}{
+		"healthcheck": []interface{}{map[string]interface{}{"test": []interface{}{"CMD", "true"}, "interval": "40s"}},
+	})
+	reported := podmanDefaultContainer()
+	reported.Config.Healthcheck = &container.HealthConfig{Test: []string{"CMD", "true"}, Interval: 40 * time.Second, Timeout: 30 * time.Second, Retries: 3}
+	c := podmanContainerForState(d, reported, podmanContainerLookups{})
+	if want := (container.HealthConfig{Test: []string{"CMD", "true"}, Interval: 40 * time.Second}); !reflect.DeepEqual(*c.Config.Healthcheck, want) {
+		t.Fatalf("expected the healthcheck %#v, got %#v", want, *c.Config.Healthcheck)
+	}
+	if reported.Config.Healthcheck.Timeout != 30*time.Second {
+		t.Fatal("expected the inspected container not to be modified")
+	}
+
+	// a container without a configured healthcheck reports the one of its image
+	c = podmanContainerForState(testContainerResourceData(t, map[string]interface{}{}), reported, podmanContainerLookups{})
+	if !reflect.DeepEqual(c.Config.Healthcheck, reported.Config.Healthcheck) {
+		t.Fatalf("expected the reported healthcheck, got %#v", c.Config.Healthcheck)
 	}
 }
