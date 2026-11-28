@@ -67,8 +67,19 @@ func flattenContainerNetworks(in *container.NetworkSettings) []interface{} {
 		return out
 	}
 
+	// sorted by the name of the network, so the order does not change from one read to the next
 	networks := in.Networks
-	for networkName, networkData := range networks {
+	networkNames := make([]string, 0, len(networks))
+	for networkName := range networks {
+		networkNames = append(networkNames, networkName)
+	}
+	sort.Strings(networkNames)
+
+	for _, networkName := range networkNames {
+		networkData := networks[networkName]
+		if networkData == nil {
+			continue
+		}
 		m := make(map[string]interface{})
 		m["network_name"] = networkName
 		m["ip_address"] = networkData.IPAddress
