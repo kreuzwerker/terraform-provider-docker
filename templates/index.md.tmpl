@@ -102,6 +102,8 @@ fail during `terraform plan` with an error like
 - the `docker_plugin` resource and data source
 - `docker_network` with `driver = "overlay"` or `ingress = true`
 - `docker_volume` with a `cluster` block
+- `docker_container` with `gpus`, with a `runtime` other than the default OCI runtime of the engine and, before Podman 5, with `device_requests`.
+  Podman would accept these settings and ignore them. With Podman 5 a GPU is requested as a CDI device, e.g. `device_ids = ["nvidia.com/gpu=all"]` in a `device_requests` block.
 
 `docker_secret` is supported, because Podman has secrets of its own which do not need a swarm.
 
@@ -128,7 +130,14 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   The provider reports a warning when the network is created and keeps the configured values in the state.
   Podman also generates a gateway, and with `ipv6 = true` a subnet, if none is configured. These are not shown as a diff.
 - **Container updates**: Podman before version 5 cannot update a running container. Changing `restart`, `max_retry_count`, `cpu_shares`, `cpu_set`,
-  `memory`, `memory_reservation`, `memory_swap` or one of the `device_*` limits replaces the container there instead of updating it in place.
+  `memory`, `memory_reservation` or `memory_swap` replaces the container there instead of updating it in place.
+  A change of the `device_read_bps`, `device_read_iops`, `device_write_bps` and `device_write_iops` limits replaces the container on every version of Podman.
+  Limits which were changed with `podman update` are only shown as a diff on Podman 5, older versions do not report them.
+- **Container settings**: Podman ignores the `domainname` of a container, and before version 5 also its `cgroupns_mode`. The provider reports
+  a warning when the container is created and keeps the configured values in the state.
+  A `healthcheck` reads back as configured, although Podman fills in its own defaults for the values which are not set.
+- **Pruning**: the `docker_system_prune` action does not prune a build cache on Podman, which has none. The intermediate images of a build
+  are removed together with the other unused images.
 - **Computed defaults**: attributes you do not configure read back the defaults of Podman, which differ from the ones of Docker,
   for example `log_driver`, `runtime`, `ipc_mode`, `stop_signal` or `shm_size`.
 - **Import**: after `terraform import` of a `docker_container` the `image` is the image ID. Settings which Podman does not report, like
@@ -140,7 +149,8 @@ Rootless Podman runs without root privileges, which adds some limits of its own:
 
 - **Ports**: host ports below 1024 cannot be published, unless `net.ipv4.ip_unprivileged_port_start` is lowered on the host.
 - **Resource limits**: only the cgroup controllers which are delegated to the user can be used, typically `cpu`, `memory` and `pids`.
-  `cpu_set` fails when the container starts, unless the `cpuset` controller is delegated as well. `device_cgroup_rules` are rejected.
+  `cpu_set` fails when the container starts, unless the `cpuset` controller is delegated as well, and so do the `device_read_bps`, `device_read_iops`,
+  `device_write_bps` and `device_write_iops` limits without the `io` controller. `device_cgroup_rules` are rejected.
 - **Ulimits**: rootless Podman 4.9 does not apply `ulimit`. The provider reports a warning in that case.
 - **Build limits**: with `use_legacy_builder` rootless Podman does not apply the `cpu_*` and `memory*` limits of a `build` block.
 - **Storage**: images, volumes and containers are separate for each user and for root. Resources created with the rootful socket are not visible through a rootless one and vice versa.
