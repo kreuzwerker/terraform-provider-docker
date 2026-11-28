@@ -825,10 +825,10 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 			}
 		}
 		// A network the container was disconnected from outside of Terraform is removed from the
-		// state, so the plan shows the missing network and the container is replaced. The check
-		// is limited to running containers: the engines do not report the endpoints of a
-		// stopped container reliably.
-		if currentNetworksAdvanced, ok := d.Get("networks_advanced").(*schema.Set); ok && currentNetworksAdvanced.Len() > 0 && container.State != nil && container.State.Running {
+		// state and a network it was connected to is added to it, so the plan shows the difference
+		// and the container is replaced. The check is limited to running containers: the engines
+		// do not report the endpoints of a stopped container reliably.
+		if currentNetworksAdvanced, ok := d.Get("networks_advanced").(*schema.Set); ok && container.State != nil && container.State.Running {
 			resolveNetwork := func(nameOrID string) (string, string, bool) {
 				inspectedNetwork, err := client.NetworkInspect(ctx, nameOrID, network.InspectOptions{})
 				if err != nil {
@@ -837,9 +837,17 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 				}
 				return inspectedNetwork.Name, inspectedNetwork.ID, true
 			}
-			if connected, disconnected := connectedNetworksAdvanced(currentNetworksAdvanced.List(), container.NetworkSettings.Networks, resolveNetwork); disconnected {
+			networksAdvanced, disconnected := connectedNetworksAdvanced(currentNetworksAdvanced.List(), container.NetworkSettings.Networks, resolveNetwork)
+			if disconnected {
 				log.Printf("[WARN] Container %s is not connected to all of its configured networks anymore. Removing the missing networks from the state to trigger a replacement.", container.ID)
-				if err := d.Set("networks_advanced", connected); err != nil {
+			}
+			connected := newlyConnectedNetworks(networksAdvanced, containerNetworkDataNames(d.Get("network_data")), container.NetworkSettings.Networks, resolveNetwork)
+			for _, networkName := range connected {
+				log.Printf("[WARN] Container %s was connected to the network %s outside of Terraform. Adding the network to the state to trigger a replacement.", container.ID, networkName)
+				networksAdvanced = append(networksAdvanced, map[string]interface{}{"name": networkName})
+			}
+			if disconnected || len(connected) > 0 {
+				if err := d.Set("networks_advanced", networksAdvanced); err != nil {
 					log.Printf("[WARN] failed to set networks_advanced: %s", err)
 				}
 			}
