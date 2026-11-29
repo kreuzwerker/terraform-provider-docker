@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -222,6 +223,30 @@ func TestAccDockerCompose_destroyRemovesDisabledProfile(t *testing.T) {
 					testCheckComposeContainerRunning(projectName, "app", &app),
 					testCheckComposeContainerRunning(projectName, "optional", &optional),
 				),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_failedStartIsCleanedUp applies an application with a service which cannot
+// be started. The containers which exist by then must not be left behind: the application is
+// stored as tainted and removed by the destroy.
+func TestAccDockerCompose_failedStartIsCleanedUp(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-start-fails-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeStartFailsConfig"), projectName, fixturesDir),
+				ExpectError: regexp.MustCompile(`Docker Compose start failed`),
 			},
 		},
 	})
