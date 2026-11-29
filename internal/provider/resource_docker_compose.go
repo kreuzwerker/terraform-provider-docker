@@ -157,16 +157,6 @@ func (r *dockerComposeResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	if err := service.Create(ctx, project, upOptions.Create); err != nil {
-		resp.Diagnostics.AddError("Docker Compose create failed", err.Error())
-		return
-	}
-
-	if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
-		resp.Diagnostics.AddError("Docker Compose start failed", err.Error())
-		return
-	}
-
 	contentHash, hashDiags := computeComposeContentHash(ctx, plan)
 	resp.Diagnostics.Append(hashDiags...)
 	if resp.Diagnostics.HasError() {
@@ -176,6 +166,15 @@ func (r *dockerComposeResource) Create(ctx context.Context, req resource.CreateR
 	plan.ProjectName = types.StringValue(project.Name)
 	plan.ID = types.StringValue(project.Name)
 	plan.ContentHash = types.StringValue(contentHash)
+
+	// An application which fails to be created or started may have containers and networks by
+	// then. It is stored in the state together with the error, so Terraform marks it as tainted
+	// and removes it with the next apply or destroy instead of leaving it behind.
+	if err := service.Create(ctx, project, upOptions.Create); err != nil {
+		resp.Diagnostics.AddError("Docker Compose create failed", err.Error())
+	} else if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
+		resp.Diagnostics.AddError("Docker Compose start failed", err.Error())
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
