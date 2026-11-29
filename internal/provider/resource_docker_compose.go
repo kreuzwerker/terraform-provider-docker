@@ -36,8 +36,13 @@ var (
 
 var readComposeBuildInfo = debug.ReadBuildInfo
 
-// composeAllProfiles is the profile which enables the services of every profile of a Compose project.
-const composeAllProfiles = "*"
+const (
+	// composeAllProfiles is the profile which enables the services of every profile of a Compose project.
+	composeAllProfiles = "*"
+	// composeHealthStarting and composeHealthUnhealthy are the states of a health check which has not passed.
+	composeHealthStarting  = "starting"
+	composeHealthUnhealthy = "unhealthy"
+)
 
 type dockerComposeResource struct {
 	providerConfig *ProviderConfig
@@ -112,7 +117,7 @@ func (r *dockerComposeResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 			},
 			"wait_timeout": schema.StringAttribute{
-				MarkdownDescription: "Optional duration for `wait`, for example `30s` or `2m`.",
+				MarkdownDescription: "Optional duration for `wait`, for example `30s` or `2m`. The apply fails if a service is not healthy by then.",
 				Optional:            true,
 			},
 			"content_hash": schema.StringAttribute{
@@ -172,7 +177,7 @@ func (r *dockerComposeResource) Create(ctx context.Context, req resource.CreateR
 	// and removes it with the next apply or destroy instead of leaving it behind.
 	if err := service.Create(ctx, project, upOptions.Create); err != nil {
 		resp.Diagnostics.AddError("Docker Compose create failed", err.Error())
-	} else if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
+	} else if err := startComposeProject(ctx, service, project.Name, upOptions.Start); err != nil {
 		resp.Diagnostics.AddError("Docker Compose start failed", err.Error())
 	}
 
@@ -262,7 +267,7 @@ func (r *dockerComposeResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
+	if err := startComposeProject(ctx, service, project.Name, upOptions.Start); err != nil {
 		resp.Diagnostics.AddError("Docker Compose update start failed", err.Error())
 		return
 	}
@@ -391,6 +396,44 @@ func buildComposeUpOptions(model dockerComposeResourceModel, project *composetyp
 			WaitTimeout: waitTimeout,
 		},
 	}, true
+}
+
+// startComposeProject starts the services of the project and waits for them if that is asked for.
+// Compose stops waiting without an error when the wait timeout expires, so the services are
+// looked at once more: the apply must not succeed while a service is not healthy.
+func startComposeProject(ctx context.Context, service composeapi.Service, projectName string, options composeapi.StartOptions) error {
+	if err := service.Start(ctx, projectName, options); err != nil {
+		return err
+	}
+
+	if !options.Wait || options.WaitTimeout <= 0 {
+		return nil
+	}
+
+	containers, err := service.Ps(ctx, projectName, composeapi.PsOptions{All: true})
+	if err != nil {
+		return err
+	}
+
+	if notHealthy := composeServicesNotHealthy(containers); len(notHealthy) > 0 {
+		return fmt.Errorf("application not healthy after %s: %s", options.WaitTimeout, strings.Join(notHealthy, ", "))
+	}
+
+	return nil
+}
+
+// composeServicesNotHealthy returns the services with a container whose health check has not
+// passed, together with the state of the health check, in alphabetical order.
+func composeServicesNotHealthy(containers []composeapi.ContainerSummary) []string {
+	notHealthy := []string{}
+	for _, container := range containers {
+		if container.Health == composeHealthStarting || container.Health == composeHealthUnhealthy {
+			notHealthy = append(notHealthy, fmt.Sprintf("service %s is %s", container.Service, container.Health))
+		}
+	}
+	sort.Strings(notHealthy)
+
+	return notHealthy
 }
 
 func loadComposeProject(ctx context.Context, model dockerComposeResourceModel) (*composetypes.Project, diag.Diagnostics) {

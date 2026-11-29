@@ -238,3 +238,43 @@ func TestLoadComposeProjectForRemoval_EnablesEveryProfile(t *testing.T) {
 		t.Fatalf("services of the project to remove = %q, want %q", got, "app,optional")
 	}
 }
+
+func TestComposeServicesNotHealthy(t *testing.T) {
+	cases := []struct {
+		name       string
+		containers []composeapi.ContainerSummary
+		expected   string
+	}{
+		{
+			name: "Should accept services which are healthy, have no health check or have ended",
+			containers: []composeapi.ContainerSummary{
+				{Service: "web", State: "running", Health: "healthy"},
+				{Service: "worker", State: "running"},
+				{Service: "job", State: "exited"},
+			},
+			expected: "",
+		},
+		{
+			name: "Should report the services whose health check has not passed in alphabetical order",
+			containers: []composeapi.ContainerSummary{
+				{Service: "web", State: "running", Health: "starting"},
+				{Service: "worker", State: "running", Health: "healthy"},
+				{Service: "db", State: "running", Health: "unhealthy"},
+			},
+			expected: "service db is unhealthy, service web is starting",
+		},
+		{
+			name:       "Should accept a project without containers",
+			containers: nil,
+			expected:   "",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := strings.Join(composeServicesNotHealthy(c.containers), ", "); got != c.expected {
+				t.Fatalf("services which are not healthy = %q, want %q", got, c.expected)
+			}
+		})
+	}
+}
