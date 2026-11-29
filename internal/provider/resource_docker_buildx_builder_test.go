@@ -3,11 +3,13 @@ package provider
 import (
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	pkgerrors "github.com/pkg/errors"
 )
 
@@ -114,6 +116,42 @@ resource "docker_buildx_builder" "foo" {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("docker_buildx_builder.foo", "docker_container.0.restart_policy", "always"),
 				),
+			},
+		},
+	})
+}
+
+// TestAccDockerBuildxBuilder_FailedBootstrap creates a builder which cannot be booted, because
+// its BuildKit image does not exist. The builder must not stay behind: a second apply has to
+// fail for the same reason instead of finding the name taken, and the destroy has to remove it.
+func TestAccDockerBuildxBuilder_FailedBootstrap(t *testing.T) {
+	config := `
+resource "docker_buildx_builder" "foo" {
+  name      = "tftest-buildx-failed-bootstrap"
+  bootstrap = true
+  docker_container {
+    image = "127.0.0.1:1/tftest/no-such-buildkit:latest"
+  }
+}
+`
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if err := testAccDockerCLI(t, "buildx", "inspect", "tftest-buildx-failed-bootstrap").Run(); err == nil {
+				return fmt.Errorf("the builder tftest-buildx-failed-bootstrap still exists")
+			}
+
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:      config,
+				ExpectError: regexp.MustCompile(`failed to bootstrap Buildx builder`),
+			},
+			{
+				Config:      config,
+				ExpectError: regexp.MustCompile(`failed to bootstrap Buildx builder`),
 			},
 		},
 	})
