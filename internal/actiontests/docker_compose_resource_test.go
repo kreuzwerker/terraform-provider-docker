@@ -53,6 +53,54 @@ func TestAccDockerCompose_basicUpdate(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_projectNameReplacesProject changes the project name: the application of the
+// old name must be removed instead of being left behind without an owner.
+func TestAccDockerCompose_projectNameReplacesProject(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-name-%d", time.Now().UnixNano())
+	renamedProjectName := projectName + "-renamed"
+	fixturesDir := composeResourceFixturesDir(t)
+	var web containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy: resource.ComposeTestCheckFunc(
+			testCheckComposeProjectRemoved(projectName),
+			testCheckComposeProjectRemoved(renamedProjectName),
+		),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeUpdatedConfig"), projectName, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_compose.test", "project_name", projectName),
+					testCheckComposeContainerRunning(projectName, "web", &web),
+				),
+			},
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeUpdatedConfig"), renamedProjectName, fixturesDir),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("docker_compose.test", plancheck.ResourceActionReplace),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_compose.test", "id", renamedProjectName),
+					resource.TestCheckResourceAttr("docker_compose.test", "project_name", renamedProjectName),
+					testCheckComposeContainerRunning(renamedProjectName, "web", &web),
+					testCheckComposeProjectRemoved(projectName),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_profilesAndEnvFiles(t *testing.T) {
 	preCheckDocker(t)
 
