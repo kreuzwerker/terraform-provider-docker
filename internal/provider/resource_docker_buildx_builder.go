@@ -506,14 +506,17 @@ func resourceDockerBuildxBuilderCreate(ctx context.Context, d *schema.ResourceDa
 	// Release it so we aren't holding the file lock during the boot.
 	release()
 
+	// The builder exists from here on. It gets its ID before it is booted, so a builder which
+	// fails to boot is stored as tainted and replaced by the next apply. Without the ID it would
+	// stay behind and every further apply would fail, because its name is taken.
+	d.SetId(b.Name)
+	d.Set("name", b.Name)
+
 	if d.Get("bootstrap").(bool) {
 		if _, err = b.Boot(ctx); err != nil {
 			return diag.FromErr(fmt.Errorf("failed to bootstrap Buildx builder: %w", err))
 		}
 	}
-
-	d.SetId(b.Name)
-	d.Set("name", b.Name)
 
 	return resourceDockerBuildxBuilderRead(ctx, d, meta)
 }
