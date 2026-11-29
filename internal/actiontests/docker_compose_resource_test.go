@@ -252,6 +252,30 @@ func TestAccDockerCompose_failedStartIsCleanedUp(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_waitTimeoutExpires waits for a service which never becomes healthy: the
+// apply must fail when the timeout expires instead of reporting success.
+func TestAccDockerCompose_waitTimeoutExpires(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-wait-timeout-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeWaitTimeoutConfig"), projectName, fixturesDir),
+				// Compose reports the expired timeout itself if it is busy with the engine at that moment
+				ExpectError: regexp.MustCompile(`application\s+not\s+healthy\s+after\s+5s`),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_inPlaceComposeYAMLUpdate(t *testing.T) {
 	preCheckDocker(t)
 

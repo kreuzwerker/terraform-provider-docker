@@ -70,7 +70,7 @@ resource "docker_compose" "app" {
 - `project_name` (String) Optional Compose project name. If omitted, Compose derives the project name the same way as the CLI. Changing the project name replaces the Compose application.
 - `remove_orphans` (Boolean) If `true`, remove containers for services that are no longer present in the Compose configuration during apply and destroy.
 - `wait` (Boolean) If `true`, wait until services reach the running or healthy state before returning from apply.
-- `wait_timeout` (String) Optional duration for `wait`, for example `30s` or `2m`.
+- `wait_timeout` (String) Optional duration for `wait`, for example `30s` or `2m`. The apply fails if a service is not healthy by then.
 
 ### Read-Only
 
