@@ -276,6 +276,45 @@ func TestAccDockerCompose_waitTimeoutExpires(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_destroyWithoutComposeFile deletes the Compose file before the destroy: the
+// application must still be removed, by its project name.
+func TestAccDockerCompose_destroyWithoutComposeFile(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-no-file-%d", time.Now().UnixNano())
+	fixturesDir := copyComposeResourceFixtures(t)
+	config := fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeConfig"), projectName, fixturesDir)
+	var web containertypes.InspectResponse
+	var worker containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+			{
+				PreConfig: func() {
+					if err := os.Remove(filepath.Join(fixturesDir, "testAccDockerComposeConfig.compose.yaml")); err != nil {
+						t.Fatalf("failed to remove the compose fixture: %v", err)
+					}
+				},
+				// the resource leaves the configuration together with its file
+				Config: `resource "terraform_data" "placeholder" {}`,
+				Check:  testCheckComposeProjectRemoved(projectName),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_inPlaceComposeYAMLUpdate(t *testing.T) {
 	preCheckDocker(t)
 
