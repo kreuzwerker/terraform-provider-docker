@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var (
@@ -110,7 +112,7 @@ func (r *dockerComposeResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 			},
 			"content_hash": schema.StringAttribute{
-				MarkdownDescription: "SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update.",
+				MarkdownDescription: "SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update. It is empty after a refresh which found a service without a container, so the next apply starts the service again.",
 				Computed:            true,
 			},
 		},
@@ -217,6 +219,19 @@ func (r *dockerComposeResource) Read(ctx context.Context, req resource.ReadReque
 			return
 		}
 		state.ContentHash = types.StringValue(contentHash)
+	}
+
+	// A service whose containers were removed outside of Terraform has to come back. The content
+	// hash is the attribute which is compared at plan time, so it is cleared: the next plan
+	// shows an update, which starts the missing service again.
+	if project, loadDiags := loadComposeProject(ctx, state); !loadDiags.HasError() {
+		if missingServices := composeMissingServices(project, containers); len(missingServices) > 0 {
+			tflog.Warn(ctx, "Services of the Compose project have no container", map[string]interface{}{
+				"project":  projectName,
+				"services": strings.Join(missingServices, ", "),
+			})
+			state.ContentHash = types.StringValue("")
+		}
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -442,6 +457,26 @@ func loadComposeProject(ctx context.Context, model dockerComposeResourceModel) (
 	}
 
 	return project, diags
+}
+
+// composeMissingServices returns the services of the project which should have a container but
+// have none, in alphabetical order. A container which exists but does not run is not missing: a
+// service is allowed to end.
+func composeMissingServices(project *composetypes.Project, containers []composeapi.ContainerSummary) []string {
+	servicesWithContainer := make(map[string]bool, len(containers))
+	for _, container := range containers {
+		servicesWithContainer[container.Service] = true
+	}
+
+	missingServices := []string{}
+	for serviceName, service := range project.Services {
+		if service.GetScale() > 0 && !servicesWithContainer[serviceName] {
+			missingServices = append(missingServices, serviceName)
+		}
+	}
+	sort.Strings(missingServices)
+
+	return missingServices
 }
 
 func composeVersionLabel() string {

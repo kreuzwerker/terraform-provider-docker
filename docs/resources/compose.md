@@ -74,5 +74,5 @@ resource "docker_compose" "app" {
 
 ### Read-Only
 
-- `content_hash` (String) SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update.
+- `content_hash` (String) SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update. It is empty after a refresh which found a service without a container, so the next apply starts the service again.
 - `id` (String) The Compose project name used as the Terraform resource ID.

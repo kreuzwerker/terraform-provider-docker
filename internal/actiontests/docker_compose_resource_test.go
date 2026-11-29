@@ -101,6 +101,66 @@ func TestAccDockerCompose_projectNameReplacesProject(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_removedServiceContainer removes the container of one service outside of
+// Terraform: the next plan must show an update and the apply must start the service again.
+func TestAccDockerCompose_removedServiceContainer(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-drift-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+	config := fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeConfig"), projectName, fixturesDir)
+	var web containertypes.InspectResponse
+	var worker containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+			{
+				PreConfig: func() {
+					client, err := newDockerClient()
+					if err != nil {
+						t.Fatalf("failed to create the Docker client: %v", err)
+					}
+					defer client.Close() // nolint:errcheck
+
+					if err := client.ContainerRemove(context.Background(), worker.ID, containertypes.RemoveOptions{Force: true}); err != nil {
+						t.Fatalf("failed to remove the container of the service worker: %v", err)
+					}
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("docker_compose.test", plancheck.ResourceActionUpdate),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_profilesAndEnvFiles(t *testing.T) {
 	preCheckDocker(t)
 
