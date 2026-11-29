@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeapi "github.com/docker/compose/v2/pkg/api"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 )
@@ -137,5 +139,65 @@ func TestDockerComposeSchema_ProjectNameReplaces(t *testing.T) {
 		!strings.Contains(descriptions[0], "state will not change") ||
 		!strings.Contains(descriptions[1], "destroy and recreate") {
 		t.Fatalf("project_name must use the state for an unknown value and require a replacement, got %q", descriptions)
+	}
+}
+
+func TestComposeMissingServices(t *testing.T) {
+	noReplicas := 0
+	project := &composetypes.Project{
+		Name: "app",
+		Services: composetypes.Services{
+			"web":    composetypes.ServiceConfig{Name: "web"},
+			"worker": composetypes.ServiceConfig{Name: "worker"},
+			"job":    composetypes.ServiceConfig{Name: "job"},
+			"idle":   composetypes.ServiceConfig{Name: "idle", Scale: &noReplicas},
+		},
+	}
+
+	cases := []struct {
+		name       string
+		containers []composeapi.ContainerSummary
+		expected   string
+	}{
+		{
+			name: "Should report nothing if every service has a container",
+			containers: []composeapi.ContainerSummary{
+				{Service: "web", State: "running"},
+				{Service: "worker", State: "running"},
+				{Service: "job", State: "running"},
+			},
+			expected: "",
+		},
+		{
+			name: "Should not report a service whose container has ended",
+			containers: []composeapi.ContainerSummary{
+				{Service: "web", State: "running"},
+				{Service: "worker", State: "running"},
+				{Service: "job", State: "exited"},
+			},
+			expected: "",
+		},
+		{
+			name: "Should report the services without a container in alphabetical order",
+			containers: []composeapi.ContainerSummary{
+				{Service: "web", State: "running"},
+				{Service: "web", State: "running"},
+				{Service: "orphan", State: "running"},
+			},
+			expected: "job,worker",
+		},
+		{
+			name:       "Should report every service but the ones without replicas if there is no container",
+			containers: nil,
+			expected:   "job,web,worker",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := strings.Join(composeMissingServices(project, c.containers), ","); got != c.expected {
+				t.Fatalf("missing services = %q, want %q", got, c.expected)
+			}
+		})
 	}
 }
