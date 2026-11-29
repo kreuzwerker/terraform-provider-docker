@@ -304,10 +304,14 @@ func (r *dockerComposeResource) Delete(ctx context.Context, req resource.DeleteR
 
 	var project *composetypes.Project
 	loadedProject, diags := loadComposeProjectForRemoval(ctx, state)
-	resp.Diagnostics.Append(diags...)
-	if !diags.HasError() {
+	if diags.HasError() {
+		// The Compose files may be gone or broken by now. That must not keep the application
+		// alive: Compose then removes the containers and networks which carry the project name.
+		diags = composeErrorsAsWarnings(diags, "The Compose application is removed by its project name instead.")
+	} else {
 		project = loadedProject
 	}
+	resp.Diagnostics.Append(diags...)
 
 	if err := service.Down(ctx, projectName, composeapi.DownOptions{
 		Project:       project,
@@ -532,6 +536,22 @@ func loadComposeProjectForRemoval(ctx context.Context, model dockerComposeResour
 	model.Profiles = types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composeAllProfiles)})
 
 	return loadComposeProject(ctx, model)
+}
+
+// composeErrorsAsWarnings turns the errors of the diagnostics into warnings and appends the hint
+// to their details.
+func composeErrorsAsWarnings(diags diag.Diagnostics, hint string) diag.Diagnostics {
+	var warnings diag.Diagnostics
+	for _, diagnostic := range diags {
+		if diagnostic.Severity() != diag.SeverityError {
+			warnings.Append(diagnostic)
+			continue
+		}
+
+		warnings.AddWarning(diagnostic.Summary(), strings.TrimSpace(diagnostic.Detail()+"\n\n"+hint))
+	}
+
+	return warnings
 }
 
 func composeVersionLabel() string {

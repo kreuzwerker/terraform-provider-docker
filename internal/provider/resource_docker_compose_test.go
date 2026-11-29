@@ -14,6 +14,7 @@ import (
 	composetypes "github.com/compose-spec/compose-go/v2/types"
 	composeapi "github.com/docker/compose/v2/pkg/api"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -276,5 +277,29 @@ func TestComposeServicesNotHealthy(t *testing.T) {
 				t.Fatalf("services which are not healthy = %q, want %q", got, c.expected)
 			}
 		})
+	}
+}
+
+func TestComposeErrorsAsWarnings(t *testing.T) {
+	var diags diag.Diagnostics
+	diags.AddWarning("Deprecated", "the attribute is deprecated")
+	diags.AddError("Docker Compose project load failed", "open compose.yaml: no such file or directory")
+
+	warnings := composeErrorsAsWarnings(diags, "The Compose application is removed by its project name instead.")
+	if warnings.HasError() {
+		t.Fatalf("expected no error, got %v", warnings.Errors())
+	}
+	if len(warnings) != 2 {
+		t.Fatalf("expected 2 warnings, got %d: %v", len(warnings), warnings)
+	}
+	if warnings[0].Summary() != "Deprecated" || warnings[0].Detail() != "the attribute is deprecated" {
+		t.Fatalf("a warning must be kept as it is, got %q: %q", warnings[0].Summary(), warnings[0].Detail())
+	}
+	if warnings[1].Summary() != "Docker Compose project load failed" {
+		t.Fatalf("summary = %q, want the summary of the error", warnings[1].Summary())
+	}
+	expectedDetail := "open compose.yaml: no such file or directory\n\nThe Compose application is removed by its project name instead."
+	if warnings[1].Detail() != expectedDetail {
+		t.Fatalf("detail = %q, want %q", warnings[1].Detail(), expectedDetail)
 	}
 }
