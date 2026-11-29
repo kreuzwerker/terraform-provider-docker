@@ -104,6 +104,9 @@ fail during `terraform plan` with an error like
 - `docker_volume` with a `cluster` block
 - `docker_container` with `gpus`, with a `runtime` other than the default OCI runtime of the engine and, before Podman 5, with `device_requests`.
   Podman would accept these settings and ignore them. With Podman 5 a GPU is requested as a CDI device, e.g. `device_ids = ["nvidia.com/gpu=all"]` in a `device_requests` block.
+- `docker_container` with `link_local_ips`, `driver_opts` or `gw_priority` in a `networks_advanced` block, or with `volume_options` in a `mounts` block
+  (`no_copy`, `labels`, `driver_options`, `subpath` and a `driver_name` other than `local`). Podman would ignore these settings as well.
+  Create the volume with a `docker_volume` resource to set its driver, driver options and labels.
 
 `docker_secret` is supported, because Podman has secrets of its own which do not need a swarm.
 
@@ -124,6 +127,8 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   `force_remove` only untags an image which is still used by a container, like on Docker.
 - **Default network**: the default network of Podman is called `podman`. The API also reports it as `bridge`, so `network_mode = "bridge"`
   keeps working, but the `network_data` of a container lists it with the name `podman`.
+- **Network modes**: besides the network modes of Docker, `network_mode` accepts the ones of Podman: `slirp4netns` and `pasta`, also with options
+  like `slirp4netns:mtu=1400`, and `private`. `pasta` is only available for rootless containers.
 - **Network settings**: Podman ignores `attachable`, `ipam_driver`, `ipam_options` and `aux_address` of `docker_network`.
   Of the driver `options` it only knows the MTU (`com.docker.network.driver.mtu` or `mtu`), `com.docker.network.bridge.name` of a bridge network
   and `parent` and `mode` of a macvlan or ipvlan network, and ignores the others.
@@ -136,6 +141,7 @@ does not show a diff on Podman afterwards. Keep the following in mind:
 - **Container settings**: Podman ignores the `domainname` of a container, and before version 5 also its `cgroupns_mode`. The provider reports
   a warning when the container is created and keeps the configured values in the state.
   A `healthcheck` reads back as configured, although Podman fills in its own defaults for the values which are not set.
+  `storage_opts` are only accepted if the storage of Podman is on XFS with project quotas, otherwise Podman refuses to create the container.
 - **Pruning**: the `docker_system_prune` action does not prune a build cache on Podman, which has none. The intermediate images of a build
   are removed together with the other unused images.
 - **Computed defaults**: attributes you do not configure read back the defaults of Podman, which differ from the ones of Docker,
