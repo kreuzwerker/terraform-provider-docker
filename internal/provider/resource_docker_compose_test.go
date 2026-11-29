@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -9,6 +10,9 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 )
 
 func TestComposeVersionLabel_FallbackToBuildInfo(t *testing.T) {
@@ -111,5 +115,27 @@ func TestHashComposeContentFiles_MissingFile(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "missing.env") {
 		t.Fatalf("error = %v, want path mention", err)
+	}
+}
+
+func TestDockerComposeSchema_ProjectNameReplaces(t *testing.T) {
+	ctx := context.Background()
+	var response resource.SchemaResponse
+	NewDockerComposeResource().Schema(ctx, resource.SchemaRequest{}, &response)
+
+	attribute, ok := response.Schema.Attributes["project_name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("project_name is not a string attribute: %T", response.Schema.Attributes["project_name"])
+	}
+
+	// the name is kept once it is known, another name must replace the application
+	var descriptions []string
+	for _, planModifier := range attribute.PlanModifiers {
+		descriptions = append(descriptions, planModifier.Description(ctx))
+	}
+	if len(descriptions) != 2 ||
+		!strings.Contains(descriptions[0], "state will not change") ||
+		!strings.Contains(descriptions[1], "destroy and recreate") {
+		t.Fatalf("project_name must use the state for an unknown value and require a replacement, got %q", descriptions)
 	}
 }
