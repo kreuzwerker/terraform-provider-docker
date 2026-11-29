@@ -18,6 +18,7 @@ import (
 	composetypes "github.com/compose-spec/compose-go/v2/types"
 	composeapi "github.com/docker/compose/v2/pkg/api"
 	compose "github.com/docker/compose/v2/pkg/compose"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -34,6 +35,9 @@ var (
 )
 
 var readComposeBuildInfo = debug.ReadBuildInfo
+
+// composeAllProfiles is the profile which enables the services of every profile of a Compose project.
+const composeAllProfiles = "*"
 
 type dockerComposeResource struct {
 	providerConfig *ProviderConfig
@@ -295,7 +299,7 @@ func (r *dockerComposeResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	var project *composetypes.Project
-	loadedProject, diags := loadComposeProject(ctx, state)
+	loadedProject, diags := loadComposeProjectForRemoval(ctx, state)
 	resp.Diagnostics.Append(diags...)
 	if !diags.HasError() {
 		project = loadedProject
@@ -477,6 +481,15 @@ func composeMissingServices(project *composetypes.Project, containers []composea
 	sort.Strings(missingServices)
 
 	return missingServices
+}
+
+// loadComposeProjectForRemoval loads the Compose project with every profile enabled. The
+// containers of a profile which an earlier apply had enabled belong to the application as well
+// and must not be left behind when the application is removed.
+func loadComposeProjectForRemoval(ctx context.Context, model dockerComposeResourceModel) (*composetypes.Project, diag.Diagnostics) {
+	model.Profiles = types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composeAllProfiles)})
+
+	return loadComposeProject(ctx, model)
 }
 
 func composeVersionLabel() string {

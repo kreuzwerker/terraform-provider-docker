@@ -13,8 +13,10 @@ import (
 
 	composetypes "github.com/compose-spec/compose-go/v2/types"
 	composeapi "github.com/docker/compose/v2/pkg/api"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 func TestComposeVersionLabel_FallbackToBuildInfo(t *testing.T) {
@@ -199,5 +201,40 @@ func TestComposeMissingServices(t *testing.T) {
 				t.Fatalf("missing services = %q, want %q", got, c.expected)
 			}
 		})
+	}
+}
+
+func TestLoadComposeProjectForRemoval_EnablesEveryProfile(t *testing.T) {
+	ctx := context.Background()
+	composePath := filepath.Join(t.TempDir(), "compose.yaml")
+	composeFile := "services:\n" +
+		"  app:\n    image: busybox:1.35.0\n" +
+		"  optional:\n    image: busybox:1.35.0\n    profiles:\n      - extras\n"
+	if err := os.WriteFile(composePath, []byte(composeFile), 0o644); err != nil {
+		t.Fatalf("write compose: %v", err)
+	}
+
+	// the profile is no longer enabled in the state of the resource
+	model := dockerComposeResourceModel{
+		ConfigPaths: types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composePath)}),
+		ProjectName: types.StringValue("app"),
+		Profiles:    types.ListNull(types.StringType),
+		EnvFiles:    types.ListNull(types.StringType),
+	}
+
+	project, diags := loadComposeProject(ctx, model)
+	if diags.HasError() {
+		t.Fatalf("loadComposeProject() diagnostics = %v", diags)
+	}
+	if got := strings.Join(project.ServiceNames(), ","); got != "app" {
+		t.Fatalf("services of the applied project = %q, want %q", got, "app")
+	}
+
+	project, diags = loadComposeProjectForRemoval(ctx, model)
+	if diags.HasError() {
+		t.Fatalf("loadComposeProjectForRemoval() diagnostics = %v", diags)
+	}
+	if got := strings.Join(project.ServiceNames(), ","); got != "app,optional" {
+		t.Fatalf("services of the project to remove = %q, want %q", got, "app,optional")
 	}
 }
