@@ -211,6 +211,9 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   `storage_opts` are only accepted if the storage of Podman is on XFS with project quotas, otherwise Podman refuses to create the container.
 - **Pruning**: the `docker_system_prune` action does not prune a build cache on Podman, which has none. The intermediate images of a build
   are removed together with the other unused images.
+- **Compose**: `docker_compose` works on Podman. Before version 5 of Podman every update of the resource recreates the containers of all
+  its services, also the ones which did not change: these versions report the name of a network where Compose expects its ID, so Compose
+  takes every container for one which lost its network.
 - **Computed defaults**: attributes you do not configure read back the defaults of Podman, which differ from the ones of Docker,
   for example `log_driver`, `runtime`, `ipc_mode`, `stop_signal` or `shm_size`.
 - **Import**: after `terraform import` of a `docker_container` the `image` is the image ID. Settings which Podman does not report, like
