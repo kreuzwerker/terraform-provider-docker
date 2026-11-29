@@ -191,6 +191,42 @@ func TestAccDockerCompose_profilesAndEnvFiles(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_destroyRemovesDisabledProfile disables a profile after its service was
+// started. As with the Compose CLI the container of the service keeps running, but the destroy
+// must remove it together with the rest of the application.
+func TestAccDockerCompose_destroyRemovesDisabledProfile(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-disabled-profile-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+	var app containertypes.InspectResponse
+	var optional containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeProfilesConfig"), projectName, fixturesDir, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "app", &app),
+					testCheckComposeContainerRunning(projectName, "optional", &optional),
+				),
+			},
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeProfilesDisabledConfig"), projectName, fixturesDir, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "app", &app),
+					testCheckComposeContainerRunning(projectName, "optional", &optional),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_inPlaceComposeYAMLUpdate(t *testing.T) {
 	preCheckDocker(t)
 
