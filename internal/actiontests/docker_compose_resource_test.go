@@ -434,14 +434,15 @@ func composeResourceFixturesDir(t *testing.T) string {
 		t.Fatalf("failed to get current working directory: %v", err)
 	}
 
-	return filepath.Join(workingDir, "..", "..", "testdata", "resources", "docker_compose")
+	// the directory is written into the configurations, where a backslash starts an escape sequence
+	return filepath.ToSlash(filepath.Join(workingDir, "..", "..", "testdata", "resources", "docker_compose"))
 }
 
 func copyComposeResourceFixtures(t *testing.T) string {
 	t.Helper()
 
 	sourceDir := composeResourceFixturesDir(t)
-	destDir := t.TempDir()
+	destDir := filepath.ToSlash(t.TempDir())
 
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {

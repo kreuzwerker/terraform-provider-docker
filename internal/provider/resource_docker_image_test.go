@@ -652,7 +652,7 @@ func TestAccDockerImage_buildx_buildlog(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageBuildxBuildLog"), buildLogPath),
+				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageBuildxBuildLog"), strings.ReplaceAll(buildLogPath, "\\", "\\\\")),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestMatchResourceAttr("docker_image.test", "name", contentDigestRegexp),
 					testCheckBuildLog,
@@ -1144,7 +1144,7 @@ func TestResolveDockerfilePath(t *testing.T) {
 				},
 				Steps: []resource.TestStep{
 					{
-						Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageDockerfileInsideContext"), tt.context, tt.dockerfile),
+						Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageDockerfileInsideContext"), strings.ReplaceAll(tt.context, "\\", "\\\\"), strings.ReplaceAll(tt.dockerfile, "\\", "\\\\")),
 						Check: resource.ComposeTestCheckFunc(
 							resource.TestMatchResourceAttr("docker_image.backend", "name", regexp.MustCompile(`\Aempty:latest\z`)),
 						),
