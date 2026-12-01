@@ -50,6 +50,11 @@ func resolveUploadID(value, field string) (int, error) {
 	if id, err := strconv.Atoi(value); err == nil {
 		return id, nil
 	}
+	// root has the ID 0 in a container, but not every host knows the name:
+	// Windows has neither the user nor the group and macOS has no group 'root'
+	if value == "root" {
+		return 0, nil
+	}
 
 	var idString string
 	if field == "group" {

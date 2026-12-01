@@ -1054,14 +1054,14 @@ func resourceDockerContainer() *schema.Resource {
 						},
 						"owner": {
 							Type:        schema.TypeString,
-							Description: "The owner of the file in the container. Names are resolved using the Terraform host's user database; numeric IDs can be used directly.",
+							Description: "The owner of the file in the container. Names are resolved using the Terraform host's user database, `root` always is `0`; numeric IDs can be used directly.",
 							Default:     "",
 							Optional:    true,
 							ForceNew:    true,
 						},
 						"group": {
 							Type:        schema.TypeString,
-							Description: "The group of the file in the container. Names are resolved using the Terraform host's group database; numeric IDs can be used directly.",
+							Description: "The group of the file in the container. Names are resolved using the Terraform host's group database, `root` always is `0`; numeric IDs can be used directly.",
 							Default:     "",
 							Optional:    true,
 							ForceNew:    true,
