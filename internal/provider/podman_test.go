@@ -351,7 +351,8 @@ func TestDiscoverDefaultHost(t *testing.T) {
 		dockerSocket string
 		env          map[string]string
 		goos         string
-		// expected is the expected host, '%s' is replaced with the temp dir
+		// expected is the expected host, 'npipe://%s/<path>' and 'unix://%s/<path>'
+		// stand for the address of the given path in the temp dir
 		expected string
 	}{
 		{
@@ -480,9 +481,13 @@ func TestDiscoverDefaultHost(t *testing.T) {
 
 			actual := discoverDefaultHost(func(key string) string { return tc.env[key] }, goos, filepath.Join(dir, defaultSocket), podmanSockets)
 
-			expected := strings.Replace(tc.expected, "%s", dir, 1)
-			if tc.dockerSocket != "" {
-				expected = strings.Replace(expected, dockerSocket, tc.dockerSocket, 1)
+			expected := tc.expected
+			if _, socket, found := strings.Cut(tc.expected, "://%s/"); found {
+				if tc.dockerSocket != "" {
+					socket = strings.Replace(socket, dockerSocket, tc.dockerSocket, 1)
+				}
+				// the separators of the path depend on the platform the test runs on
+				expected = hostFromPath(goos, filepath.Join(dir, socket))
 			}
 			if actual != expected {
 				t.Fatalf("Expected %s, got %s", expected, actual)
