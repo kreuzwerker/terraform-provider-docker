@@ -764,6 +764,37 @@ func TestPodmanContainerUnsupportedSetting(t *testing.T) {
 	}
 }
 
+func TestPodmanContainerUnsupportedHealthcheckSetting(t *testing.T) {
+	tests := []struct {
+		name        string
+		healthcheck []interface{}
+		wantError   string
+	}{
+		{name: "no healthcheck"},
+		{name: "healthcheck without a start interval", healthcheck: []interface{}{map[string]interface{}{"interval": "30s", "start_period": "10s"}}},
+		{name: "default start interval", healthcheck: []interface{}{map[string]interface{}{"interval": "30s", "start_interval": "0s"}}},
+		{name: "start interval which is not a duration", healthcheck: []interface{}{map[string]interface{}{"start_interval": "soon"}}},
+		{
+			name:        "start interval",
+			healthcheck: []interface{}{map[string]interface{}{"interval": "30s", "start_period": "10s", "start_interval": "5s"}},
+			wantError: "`start_interval = \"5s\"` of the `healthcheck` of docker_container is not supported when the provider is connected to Podman: " +
+				podmanNoHealthcheckStartIntervalReason,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := podmanContainerUnsupportedHealthcheckSetting(test.healthcheck)
+			switch {
+			case test.wantError == "" && err != nil:
+				t.Fatalf("expected no error, got %q", err)
+			case test.wantError != "" && (err == nil || err.Error() != test.wantError):
+				t.Fatalf("expected the error %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
 func TestPodmanContainerUnsupportedNetworkSetting(t *testing.T) {
 	stringSet := func(values ...interface{}) *schema.Set {
 		return schema.NewSet(schema.HashString, values)

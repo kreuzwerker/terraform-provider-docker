@@ -177,6 +177,8 @@ fail during `terraform plan` with an error like
 - `docker_container` with `link_local_ips`, `driver_opts` or `gw_priority` in a `networks_advanced` block, or with `volume_options` in a `mounts` block
   (`no_copy`, `labels`, `driver_options`, `subpath` and a `driver_name` other than `local`). Podman would ignore these settings as well.
   Create the volume with a `docker_volume` resource to set its driver, driver options and labels.
+- `docker_container` with a `start_interval` in its `healthcheck` block. Podman would ignore it as well and check the container
+  every `interval` during its start period.
 
 `docker_secret` is supported, because Podman has secrets of its own which do not need a swarm.
 
