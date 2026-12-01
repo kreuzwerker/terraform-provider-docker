@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
+	"path"
 	"runtime"
 	"strconv"
 	"strings"
@@ -150,10 +150,10 @@ func podmanSocketCandidates(getenv func(string) string, uid int) []string {
 	candidates := make([]string, 0, 3)
 
 	if runtimeDir := getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		candidates = append(candidates, filepath.Join(runtimeDir, "podman", "podman.sock"))
+		candidates = append(candidates, path.Join(runtimeDir, "podman", "podman.sock"))
 	}
 	if uid >= 0 {
-		candidates = append(candidates, filepath.Join("/run/user", strconv.Itoa(uid), "podman", "podman.sock"))
+		candidates = append(candidates, path.Join("/run/user", strconv.Itoa(uid), "podman", "podman.sock"))
 	}
 	candidates = append(candidates, "/run/podman/podman.sock")
 
