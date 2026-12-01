@@ -50,6 +50,8 @@ const (
 	podmanNoEndpointSettingReason = "the Docker compatible API of Podman ignores this setting when it connects a container to a network, the container would be connected without it"
 	// podmanNoVolumeOptionsReason is the reason why the volume options of a mount are unsupported on Podman.
 	podmanNoVolumeOptionsReason = "the Docker compatible API of Podman ignores the volume options of a mount, the volume would be mounted without them. Create the volume with a docker_volume resource to set its driver, driver options and labels"
+	// podmanNoHealthcheckStartIntervalReason is the reason why the start interval of a healthcheck is unsupported on Podman.
+	podmanNoHealthcheckStartIntervalReason = "the Docker compatible API of Podman ignores the start interval of a healthcheck, the container would be checked every `interval` during its start period as well"
 )
 
 // podmanVolumeDriver is the only volume driver of Podman which needs no plugin. A mount
@@ -752,6 +754,25 @@ func podmanContainerUnsupportedNetworkSetting(networksAdvanced []interface{}) er
 	return nil
 }
 
+// podmanContainerUnsupportedHealthcheckSetting returns the error for the start interval of the
+// given 'healthcheck' blocks. Podman accepts and ignores it since its Docker compatible API
+// announces the API version 1.44 of Docker, older versions of Podman reject it when the
+// container is created.
+func podmanContainerUnsupportedHealthcheckSetting(healthcheck []interface{}) error {
+	for _, rawHealthcheck := range healthcheck {
+		configured, ok := rawHealthcheck.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		startInterval, _ := configured["start_interval"].(string)
+		if duration, err := time.ParseDuration(startInterval); err == nil && duration != 0 {
+			return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`start_interval = %q` of the `healthcheck` of docker_container", startInterval), podmanNoHealthcheckStartIntervalReason))
+		}
+	}
+
+	return nil
+}
+
 // podmanUnsupportedVolumeOption returns the error for a volume option of the mount with the given target.
 func podmanUnsupportedVolumeOption(setting string, target string) error {
 	return fmt.Errorf("%s", podmanUnsupportedMessage(fmt.Sprintf("`%s` of the `volume_options` of the mount '%s' of docker_container", setting, target), podmanNoVolumeOptionsReason))
@@ -826,8 +847,8 @@ func podmanContainerUnsupportedPlannedMountSetting(changedKeys []string, get fun
 
 // resourceDockerContainerCustomizeDiff replaces a container if one of its limits is removed, which
 // an update cannot do, and adapts the plan of a container to Podman: it fails the plan for the
-// settings Podman would silently ignore, like some settings of its networks and the volume options
-// of its mounts, and replaces a container instead of updating it in place
+// settings Podman would silently ignore, like some settings of its networks, the volume options
+// of its mounts and the start interval of its healthcheck, and replaces a container instead of updating it in place
 // if the engine is a version of Podman without the endpoint to update a container, or for the
 // settings this endpoint does not apply.
 func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
@@ -851,6 +872,9 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 	}
 	if ignoredSetting == nil {
 		ignoredSetting = podmanContainerUnsupportedPlannedMountSetting(d.GetChangedKeysPrefix("mounts"), d.Get)
+	}
+	if healthcheck, ok := d.Get("healthcheck").([]interface{}); ok && ignoredSetting == nil {
+		ignoredSetting = podmanContainerUnsupportedHealthcheckSetting(healthcheck)
 	}
 
 	// only an existing container can be updated
