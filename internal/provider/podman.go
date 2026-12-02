@@ -2,12 +2,15 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/docker/docker/api/types"
 )
@@ -15,8 +18,11 @@ import (
 const (
 	// defaultDockerSocket is the socket the Docker daemon listens on by default.
 	defaultDockerSocket = "/var/run/docker.sock"
-	// defaultDockerHostWindows is the named pipe the Docker daemon listens on by default on Windows.
-	defaultDockerHostWindows = "npipe:////./pipe/docker_engine"
+	// defaultDockerPipeWindows is the named pipe the Docker daemon listens on by default on Windows.
+	// The Podman machine listens on it as well, if it is not taken when the machine starts.
+	defaultDockerPipeWindows = `\\.\pipe\docker_engine`
+	// defaultPodmanPipeWindows is the named pipe the API of the default Podman machine is forwarded to on Windows.
+	defaultPodmanPipeWindows = `\\.\pipe\podman-machine-default`
 	// podmanEngineComponentName is the name of the component Podman reports
 	// in the response of the Docker compatible '/version' endpoint.
 	podmanEngineComponentName = "Podman Engine"
@@ -131,6 +137,10 @@ func isPodman(ctx context.Context, meta interface{}) bool {
 
 // defaultHost returns the address of the daemon which is used if no 'host' is configured.
 func defaultHost() string {
+	if runtime.GOOS == "windows" {
+		return discoverDefaultHost(os.Getenv, runtime.GOOS, defaultDockerPipeWindows, []string{defaultPodmanPipeWindows})
+	}
+
 	return discoverDefaultHost(os.Getenv, runtime.GOOS, defaultDockerSocket, podmanSocketCandidates(os.Getenv, os.Getuid()))
 }
 
@@ -154,10 +164,11 @@ func podmanSocketCandidates(getenv func(string) string, uid int) []string {
 // The precedence is:
 //
 //  1. the 'DOCKER_HOST' environment variable
-//  2. the default named pipe of Docker on Windows
-//  3. the default socket of Docker, if it exists
-//  4. the 'CONTAINER_HOST' environment variable of Podman
-//  5. the first existing Podman socket
+//  2. the default socket of Docker, if it exists
+//  3. the 'CONTAINER_HOST' environment variable of Podman
+//  4. the first existing Podman socket
+//
+// On Windows the sockets are named pipes: the one of Docker and the one of the default Podman machine.
 //
 // If nothing is found the default socket of Docker is returned,
 // so the behaviour and the error messages for Docker do not change.
@@ -165,12 +176,14 @@ func discoverDefaultHost(getenv func(string) string, goos string, dockerSocket s
 	if v := getenv("DOCKER_HOST"); v != "" {
 		return v
 	}
+
+	dockerExists, podmanExists := pathExists, isSocket
 	if goos == "windows" {
-		return defaultDockerHostWindows
+		dockerExists, podmanExists = namedPipeExists, namedPipeExists
 	}
 
-	dockerHost := "unix://" + dockerSocket
-	if pathExists(dockerSocket) {
+	dockerHost := hostFromPath(goos, dockerSocket)
+	if dockerExists(dockerSocket) {
 		return dockerHost
 	}
 
@@ -180,13 +193,30 @@ func discoverDefaultHost(getenv func(string) string, goos string, dockerSocket s
 	}
 
 	for _, podmanSocket := range podmanSockets {
-		if isSocket(podmanSocket) {
+		if podmanExists(podmanSocket) {
 			log.Printf("[DEBUG] Docker socket %s does not exist, using Podman socket %s", dockerSocket, podmanSocket)
-			return "unix://" + podmanSocket
+			return hostFromPath(goos, podmanSocket)
 		}
 	}
 
 	return dockerHost
+}
+
+// hostFromPath returns the address of the daemon which listens on a unix socket or, on Windows,
+// on a named pipe, e.g. 'npipe:////./pipe/docker_engine' for the pipe '\\.\pipe\docker_engine'.
+func hostFromPath(goos string, path string) string {
+	if goos == "windows" {
+		return "npipe://" + strings.ReplaceAll(path, `\`, "/")
+	}
+
+	return "unix://" + path
+}
+
+// namedPipeExists returns true unless the named pipe is known to be missing. A pipe whose
+// instances are all busy cannot be inspected, but it exists.
+func namedPipeExists(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // pathExists returns true if the path exists. Symlinks are followed, so a dangling
