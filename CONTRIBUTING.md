@@ -93,7 +93,7 @@ TF_LOG=DEBUG TF_ACC=1 go test -v ./internal/provider -run ^TestAccDockerContaine
 ### Acceptance tests against Podman
 
 The provider supports [Podman](https://podman.io/) as well, so changes to resources should also be tested against it.
-You need the `podman` CLI, the suite is run against Podman 4.9 and 5.7. A Docker daemon is not required,
+You need the `podman` CLI, the suite is run against Podman 4.9 and 5.7 on Linux and 6.2 on Windows. A Docker daemon is not required,
 the Docker CLI with the buildx plugin is only used by the `TestAccDockerBuildxBuilder` tests.
 The make targets start the Podman API service if it does not listen already and export `DOCKER_HOST` for the tests.
 Run them as a regular user to test rootless Podman and as root to test rootful Podman:
@@ -128,6 +128,9 @@ Some hints:
 - Tests of features which Podman lacks, like swarm services, are skipped. Use `skipIfPodman(t, reason)` in the `PreCheck`
   for such a test and `skipIfNotPodman(t)` for a test which only applies to Podman.
 - Rootless and rootful Podman do not share images, networks or ports. Run `make testacc_podman_cleanup` before you switch between them.
+- On Windows the engine runs in the Podman machine and there is no `make`. Run the scripts of the make targets with Git Bash,
+  e.g. `TESTARGS='-run ^TestAccDockerNetwork' bash scripts/testacc_podman_full.sh`. They start the machine if it is stopped,
+  use its named pipe as `DOCKER_HOST`, e.g. `npipe:////./pipe/podman-machine-default`, and write the `registries.conf.d` drop-in into the machine.
 
 ### Update the documentation
 

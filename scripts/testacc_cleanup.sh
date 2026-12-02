@@ -15,7 +15,7 @@ rm -f "$(pwd)"/scripts/testing/certs/registry_auth.*
 echo "### removed auth and certs ###"
 
 if [ "${ENGINE_IS_PODMAN}" = "true" ]; then
-  rm -f "$(podman_registries_conf)"
+  podman_registries_conf_remove
   echo "### removed insecure registries configuration ###"
 fi
 

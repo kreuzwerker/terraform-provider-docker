@@ -10,6 +10,10 @@
 #   podman_service_start    starts the service unless it listens already
 #   podman_service_restart  restarts the service, so it reads its configuration again
 #   podman_service_stop     stops the service if podman_service_start started it
+#
+# On Windows the service runs in the Podman machine, which forwards it to a named pipe.
+# DOCKER_HOST is that pipe, e.g. 'npipe:////./pipe/podman-machine-default', a given
+# 'npipe://' value is kept. The machine is started and stopped instead of the service.
 
 # Remembers how the service was started ('systemd' or 'pid <pid>'), so only that is stopped
 PODMAN_SERVICE_STATE_FILE="$(pwd)/scripts/testing/podman-service.state"
@@ -20,16 +24,40 @@ if ! command -v podman > /dev/null 2>&1; then
   exit 1
 fi
 
-# The default socket of the user, e.g. /run/user/1000/podman/podman.sock or /run/podman/podman.sock
-PODMAN_DEFAULT_SOCKET="$(podman info --format '{{.Host.RemoteSocket.Path}}')"
-PODMAN_DEFAULT_SOCKET="${PODMAN_DEFAULT_SOCKET#unix://}"
+# Returns 0 if the Podman API service runs in the Podman machine of Windows
+podman_is_windows_machine() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) return 0;;
+    *)                    return 1;;
+  esac
+}
 
-case "${DOCKER_HOST:-}" in
-  unix://*) ;;
-  "")       export DOCKER_HOST="unix://${PODMAN_DEFAULT_SOCKET}";;
-  *)        echo "### DOCKER_HOST has to be a unix socket of Podman or unset, but is '${DOCKER_HOST}' ###" >&2; exit 1;;
-esac
-PODMAN_SOCKET="${DOCKER_HOST#unix://}"
+if podman_is_windows_machine; then
+  case "${DOCKER_HOST:-}" in
+    npipe://*) ;;
+    "")
+      # the named pipe of the default machine, e.g. \\.\pipe\podman-machine-default
+      PODMAN_MACHINE_PIPE="$(podman machine inspect --format '{{.ConnectionInfo.PodmanPipe.Path}}' | tr -d '\r' | tr '\\' '/')"
+      if [ -z "${PODMAN_MACHINE_PIPE}" ]; then
+        echo "### there is no Podman machine, create it with 'podman machine init' ###" >&2
+        exit 1
+      fi
+      export DOCKER_HOST="npipe://${PODMAN_MACHINE_PIPE}"
+      ;;
+    *) echo "### DOCKER_HOST has to be a named pipe of the Podman machine or unset, but is '${DOCKER_HOST}' ###" >&2; exit 1;;
+  esac
+else
+  # The default socket of the user, e.g. /run/user/1000/podman/podman.sock or /run/podman/podman.sock
+  PODMAN_DEFAULT_SOCKET="$(podman info --format '{{.Host.RemoteSocket.Path}}')"
+  PODMAN_DEFAULT_SOCKET="${PODMAN_DEFAULT_SOCKET#unix://}"
+
+  case "${DOCKER_HOST:-}" in
+    unix://*) ;;
+    "")       export DOCKER_HOST="unix://${PODMAN_DEFAULT_SOCKET}";;
+    *)        echo "### DOCKER_HOST has to be a unix socket of Podman or unset, but is '${DOCKER_HOST}' ###" >&2; exit 1;;
+  esac
+  PODMAN_SOCKET="${DOCKER_HOST#unix://}"
+fi
 
 # Runs systemctl for the system manager as root and for the user manager otherwise
 podman_systemctl() {
@@ -47,9 +75,15 @@ podman_socket_is_systemd() {
     && podman_systemctl cat podman.socket > /dev/null 2>&1
 }
 
-# Returns 0 if the Podman API service answers on the socket
+# Returns 0 if the Podman API service answers on the socket. Only the exit code tells:
+# newer versions of the CLI print the version of the client without the service as well.
 podman_service_is_up() {
-  podman --remote --url "${DOCKER_HOST}" version 2> /dev/null | grep -q "Podman Engine"
+  if podman_is_windows_machine; then
+    # the Podman CLI connects to the machine by default
+    podman version > /dev/null 2>&1
+  else
+    podman --remote --url "${DOCKER_HOST}" version > /dev/null 2>&1
+  fi
 }
 
 # Waits until the Podman API service answers: podman_service_wait <seconds>
@@ -66,6 +100,17 @@ podman_service_wait() {
 podman_service_start() {
   if podman_service_is_up; then
     echo "### Podman API service already listens on ${DOCKER_HOST} ###"
+    return 0
+  fi
+
+  if podman_is_windows_machine; then
+    echo "machine" > "${PODMAN_SERVICE_STATE_FILE}"
+    if ! podman machine start || ! podman_service_wait 30; then
+      echo "### Podman machine did not start ###" >&2
+      podman_service_stop
+      return 1
+    fi
+    echo "### started the Podman machine, Podman API service listens on ${DOCKER_HOST} ###"
     return 0
   fi
 
@@ -108,6 +153,10 @@ podman_service_stop() {
         echo "### stopped Podman API service (${state}) ###"
       fi
       ;;
+    machine)
+      podman machine stop || true
+      echo "### stopped the Podman machine ###"
+      ;;
     *)
       echo "### Podman API service was not started by the tests, it keeps running ###"
       ;;
@@ -128,6 +177,14 @@ podman_service_restart() {
       return $?
       ;;
   esac
+  if podman_is_windows_machine; then
+    # the service of the machine is activated by its socket as well
+    # shellcheck disable=SC2016 # the command is expanded in the machine
+    podman machine ssh 'if [ "$(id -u)" = "0" ]; then systemctl stop podman.service; else systemctl --user stop podman.service; fi' < /dev/null
+    podman_service_wait 10 || return 1
+    echo "### restarted Podman API service of the Podman machine ###"
+    return 0
+  fi
   if podman_socket_is_systemd && podman_systemctl is-active --quiet podman.socket; then
     # the socket stays open and starts the service again with the next connection
     podman_systemctl stop podman.service

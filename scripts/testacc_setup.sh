@@ -41,9 +41,7 @@ function push_image() {
 
 if [ "${ENGINE_IS_PODMAN}" = "true" ]; then
   REGISTRY_AUTH_FILE="${DOCKER_CONFIG:-${HOME}/.docker}/config.json"
-  REGISTRIES_CONF="$(podman_registries_conf)"
-  mkdir -p "$(dirname "${REGISTRIES_CONF}")"
-  cat > "${REGISTRIES_CONF}" <<EOF
+  podman_registries_conf_write <<EOF
 # Created by scripts/testacc_setup.sh of terraform-provider-docker, removed by scripts/testacc_cleanup.sh
 [[registry]]
 location = "127.0.0.1:15000"
@@ -57,7 +55,6 @@ insecure = true
 location = "127.0.0.1:15002"
 insecure = true
 EOF
-  echo "### marked the test registries as insecure in ${REGISTRIES_CONF} ###"
   echo "### restart the Podman API service if it was started before and does not stop when it is idle ###"
 fi
 
@@ -66,6 +63,7 @@ function b64() {
     GNU/Linux*) base64 -w 0 "$1";;
     Linux*)     base64 -w 0 "$1";;
     Darwin*)    base64 -i "$1";;
+    Msys*)      base64 -w 0 "$1";;
     *)          exit 1;; #bail out, complaining loudly
   esac
 }

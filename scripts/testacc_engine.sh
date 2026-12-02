@@ -9,11 +9,31 @@
 
 # Returns 0 if the given CLI is the Podman CLI
 is_podman_cli() {
-  case "$(basename "$1")" in
+  case "$(basename "$1" .exe)" in
     podman|podman-*) return 0;;
     *)               return 1;;
   esac
 }
+
+# Returns 0 if the scripts run on Windows, i.e. in Git Bash or MSYS2
+is_windows() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) return 0;;
+    *)                    return 1;;
+  esac
+}
+
+if is_windows; then
+  # The CLI is a native program, which does not know the paths of the shell like '/c/Users'.
+  # The shell must not rewrite arguments like '-v <dir>:/auth' or '-subj /C=US' as paths
+  # either, so the scripts use the Windows notation of the paths, e.g. 'C:/Users'.
+  export MSYS_NO_PATHCONV=1
+  export MSYS2_ARG_CONV_EXCL='*'
+  HOME="$(cygpath -m "${HOME}")"
+  pwd() {
+    command pwd -W
+  }
+fi
 
 # The Podman CLI is run as a remote client if DOCKER_HOST points to the engine,
 # so the scripts use the same engine as the provider does in the tests.
@@ -53,11 +73,40 @@ fi
 # Podman does not treat registries on 127.0.0.0/8 as insecure like Docker does.
 # The registries of the acceptance tests use a self signed certificate or plain http,
 # so they are marked as insecure with this drop-in for the time of the tests.
+# On Windows the engine runs in the Podman machine, so it is a file of the machine.
 podman_registries_conf() {
-  if [ "$(id -u)" = "0" ]; then
-    echo "/etc/containers/registries.conf.d/99-tftest-registries.conf"
+  local conf="registries.conf.d/99-tftest-registries.conf"
+  if is_windows; then
+    # shellcheck disable=SC2016 # the command is expanded in the machine
+    podman machine ssh 'if [ "$(id -u)" = "0" ]; then echo "/etc/containers/'"${conf}"'"; else echo "${HOME}/.config/containers/'"${conf}"'"; fi' < /dev/null | tr -d '\r'
+  elif [ "$(id -u)" = "0" ]; then
+    echo "/etc/containers/${conf}"
   else
-    echo "${HOME}/.config/containers/registries.conf.d/99-tftest-registries.conf"
+    echo "${HOME}/.config/containers/${conf}"
+  fi
+}
+
+# Writes the drop-in from stdin
+podman_registries_conf_write() {
+  local conf
+  conf="$(podman_registries_conf)"
+  if is_windows; then
+    podman machine ssh "mkdir -p '$(dirname "${conf}")' && cat > '${conf}'"
+  else
+    mkdir -p "$(dirname "${conf}")"
+    cat > "${conf}"
+  fi
+  echo "### marked the test registries as insecure in ${conf} ###"
+}
+
+# Removes the drop-in
+podman_registries_conf_remove() {
+  local conf
+  conf="$(podman_registries_conf)"
+  if is_windows; then
+    podman machine ssh "rm -f '${conf}'" < /dev/null
+  else
+    rm -f "${conf}"
   fi
 }
 
