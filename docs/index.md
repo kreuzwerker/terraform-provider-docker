@@ -64,7 +64,7 @@ When using a remote host, the daemon configuration on the remote host can apply 
 The provider also works with [Podman](https://podman.io/) through its Docker compatible API.
 Podman is detected automatically when the provider connects, so there is no setting to switch it on:
 point the provider to the socket of Podman instead of the one of Docker.
-The provider is tested against Podman 4.9 and 5.7, both rootless and rootful.
+The provider is tested against Podman 4.9 and 5.7 on Linux, both rootless and rootful, and against Podman 6.2 in the Podman machine on Windows.
 
 ```terraform
 terraform {
@@ -200,7 +200,7 @@ does not show a diff on Podman afterwards. Keep the following in mind:
 - **Default network**: the default network of Podman is called `podman`. The API also reports it as `bridge`, so `network_mode = "bridge"`
   keeps working, but the `network_data` of a container lists it with the name `podman`.
 - **Network modes**: besides the network modes of Docker, `network_mode` accepts the ones of Podman: `slirp4netns` and `pasta`, also with options
-  like `slirp4netns:mtu=1400`, and `private`. `pasta` is only available for rootless containers.
+  like `slirp4netns:mtu=1400`, and `private`. `pasta` is only available for rootless containers, `slirp4netns` was removed in Podman 6.
 - **Network settings**: Podman ignores `attachable`, `ipam_driver`, `ipam_options` and `aux_address` of `docker_network`.
   Of the driver `options` it only knows the MTU (`com.docker.network.driver.mtu` or `mtu`), `com.docker.network.bridge.name` of a bridge network
   and `parent` and `mode` of a macvlan or ipvlan network, and ignores the others.
@@ -223,7 +223,7 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   for example `log_driver`, `runtime`, `ipc_mode`, `stop_signal` or `shm_size`.
 - **Import**: after `terraform import` of a `docker_container` the `image` is the image ID. Settings which Podman does not report, like
   the ignored network settings above, are missing in the state of an imported `docker_network`.
-- **API version**: Podman implements the version 1.41 of the Docker API. Arguments which need a newer version are not available,
+- **API version**: Podman implements the version 1.41 of the Docker API, since Podman 6 the version 1.44. Arguments which need a newer version are not available,
   for example `platform` of the `docker_image_save` and `docker_image_load` actions.
 
 Rootless Podman runs without root privileges, which adds some limits of its own:
@@ -235,6 +235,23 @@ Rootless Podman runs without root privileges, which adds some limits of its own:
 - **Ulimits**: rootless Podman 4.9 does not apply `ulimit`. The provider reports a warning in that case.
 - **Build limits**: with `use_legacy_builder` rootless Podman does not apply the `cpu_*` and `memory*` limits of a `build` block.
 - **Storage**: images, volumes and containers are separate for each user and for root. Resources created with the rootful socket are not visible through a rootless one and vice versa.
+
+### Podman on Windows
+
+On Windows the engine runs in the Podman machine, a Linux system which runs on WSL by default, and the provider reaches it through a named pipe
+as described [above](#connecting-to-podman). `podman machine start` prints the pipes the machine listens on. Keep the following in mind:
+
+- **Host paths**: the `host_path` of a `volumes` block and the `source` of a bind mount may be a directory of Windows like `C:\\Users\\me\\data`
+  or `C:/Users/me/data`. Podman mounts it from where it is available in the machine, e.g. `/mnt/c/Users/me/data`, and reports that path.
+  It is not shown as a diff. Other paths are paths of the machine, for example the `device` in the `driver_opts` of a `docker_volume`.
+- **Local files**: the context of a build, the `source` of an `upload` and the files of `docker_compose` are read from Windows by the provider.
+- **Uploads**: Windows cannot resolve the name of a user or a group of a container, so set the `owner` and the `group` of an `upload`
+  as numeric IDs. Only `root` is known.
+- **Rootless**: the machine runs rootless Podman unless it is switched with `podman machine set --rootful`,
+  so the limits of rootless Podman apply. In a machine on WSL a rootless container cannot use `pid_mode = "host"` either.
+- **Image builds**: on a rootful machine, loading a large image which was built with buildx into Podman can stall and block the
+  named pipe until the machine is restarted. This was seen with Podman 6.2 and happens with `docker buildx build --load` as well.
+  Build such an image with `use_legacy_builder` or on a rootless machine.
 
 ## Disabling Docker Daemon Checking
 
