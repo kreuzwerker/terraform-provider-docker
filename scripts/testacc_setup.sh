@@ -83,9 +83,10 @@ openssl req \
 # Create auth
 mkdir -p "$(pwd)"/scripts/testing/auth
 # Start registry
+# the registries run without SELinux label separation to read the bind mounted files on hosts which enforce SELinux
 # pinned to 2.7.0 due to https://github.com/docker/docker.github.io/issues/11060
 container_cli run --rm --entrypoint htpasswd docker.io/library/registry:2.7.0 -Bbn testuser testpwd > "$(pwd)"/scripts/testing/auth/htpasswd
-container_cli run -d -p 15000:5000 --rm --name private_registry \
+container_cli run -d -p 15000:5000 --rm --name private_registry --security-opt label=disable \
   -v "$(pwd)"/scripts/testing/auth:/auth \
   -e "REGISTRY_AUTH=htpasswd" \
   -e "REGISTRY_AUTH_HTPASSWD_REALM=Registry Realm" \
@@ -96,7 +97,7 @@ container_cli run -d -p 15000:5000 --rm --name private_registry \
   -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
   docker.io/library/registry:2.7.0
 
-container_cli run -d -p 15001:5000 --rm --name http_private_registry \
+container_cli run -d -p 15001:5000 --rm --name http_private_registry --security-opt label=disable \
   -v "$(pwd)"/scripts/testing/auth:/auth \
   -e "REGISTRY_AUTH=htpasswd" \
   -e "REGISTRY_AUTH_HTPASSWD_REALM=Registry Realm" \
@@ -104,7 +105,7 @@ container_cli run -d -p 15001:5000 --rm --name http_private_registry \
   -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
   docker.io/library/registry:2.7.0
 
-container_cli run -d -p 15002:5000 --rm --name no_auth_registry \
+container_cli run -d -p 15002:5000 --rm --name no_auth_registry --security-opt label=disable \
    -v "$(pwd)"/scripts/testing/certs:/certs \
   -e "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/registry_auth.crt" \
   -e "REGISTRY_HTTP_TLS_KEY=/certs/registry_auth.key" \
