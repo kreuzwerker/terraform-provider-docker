@@ -403,18 +403,44 @@ func podmanUnappliedUlimits(configured, reported []*units.Ulimit) []string {
 // container without their cgroup permissions, which are taken from the configuration. Rootless Podman
 // mounts the devices into the container instead and does not report them at all, so the configured
 // devices are kept as they cannot be compared with anything.
+//
+// Podman derives the path of a device on the host from its device numbers and does not tell a
+// character device from a block device. '/dev/null' is reported as '/dev/ram3' on a host with RAM
+// disks, like the Podman machine on WSL, as both have the numbers 1:3. The path in the container is
+// reliable, so a device with an unknown path on the host is the configured one at the same path in
+// the container, unless that one is reported as well.
 func podmanContainerDevices(configured, reported []container.DeviceMapping) []container.DeviceMapping {
 	if len(reported) == 0 {
 		return configured
 	}
 
+	deviceContainerPath := func(device container.DeviceMapping) string {
+		if device.PathInContainer == "" {
+			return device.PathOnHost
+		}
+		return device.PathInContainer
+	}
+
 	permissionsByHostPath := make(map[string]string, len(configured))
+	hostPathByContainerPath := make(map[string]string, len(configured))
 	for _, device := range configured {
 		permissionsByHostPath[device.PathOnHost] = device.CgroupPermissions
+		hostPathByContainerPath[deviceContainerPath(device)] = device.PathOnHost
+	}
+	reportedHostPaths := make(map[string]struct{}, len(reported))
+	for _, device := range reported {
+		reportedHostPaths[device.PathOnHost] = struct{}{}
 	}
 
 	devices := make([]container.DeviceMapping, 0, len(reported))
 	for _, device := range reported {
+		if _, isConfigured := permissionsByHostPath[device.PathOnHost]; !isConfigured {
+			if hostPath, ok := hostPathByContainerPath[deviceContainerPath(device)]; ok {
+				if _, isReported := reportedHostPaths[hostPath]; !isReported {
+					device.PathOnHost = hostPath
+				}
+			}
+		}
 		if device.CgroupPermissions == "" {
 			device.CgroupPermissions = permissionsByHostPath[device.PathOnHost]
 		}
