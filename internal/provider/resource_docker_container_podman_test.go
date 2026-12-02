@@ -414,6 +414,30 @@ func TestPodmanContainerDevices(t *testing.T) {
 		t.Fatalf("expected %#v, got %#v", want, got)
 	}
 
+	// Podman reports another device with the same device numbers, e.g. the RAM disk 1:3 for /dev/null
+	aliased := []container.DeviceMapping{
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero_test"},
+		{PathOnHost: "/dev/ram3", PathInContainer: "/dev/null"},
+	}
+	if got := podmanContainerDevices(configured, aliased); !reflect.DeepEqual(got, configured) {
+		t.Fatalf("expected the configured devices, got %#v", got)
+	}
+
+	// another device at the path in the container of a configured device, which is reported as well
+	replaced := []container.DeviceMapping{
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero_test"},
+		{PathOnHost: "/dev/null", PathInContainer: "/dev/other"},
+		{PathOnHost: "/dev/full", PathInContainer: "/dev/null"},
+	}
+	want = []container.DeviceMapping{
+		{PathOnHost: "/dev/zero", PathInContainer: "/dev/zero_test", CgroupPermissions: "rwm"},
+		{PathOnHost: "/dev/null", PathInContainer: "/dev/other", CgroupPermissions: "r"},
+		{PathOnHost: "/dev/full", PathInContainer: "/dev/null"},
+	}
+	if got := podmanContainerDevices(configured, replaced); !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected %#v, got %#v", want, got)
+	}
+
 	// rootless Podman does not report the devices
 	if got := podmanContainerDevices(configured, []container.DeviceMapping{}); !reflect.DeepEqual(got, configured) {
 		t.Fatalf("expected the configured devices, got %#v", got)
