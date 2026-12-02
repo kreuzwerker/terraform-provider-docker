@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -2308,6 +2309,75 @@ func TestAccDockerContainer_noDriftMounts(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr(resourceName, "mounts.#", "3"),
 					resource.TestCheckResourceAttr(resourceName, "tmpfs.%", "2"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftHostDirectory checks that a directory of the host which is mounted
+// into a container does not cause a diff. On Windows the engine runs in a Linux machine and
+// reports the path the directory has there, e.g. '/mnt/c/Users/me/data' for 'C:\Users\me\data'.
+func TestAccDockerContainer_noDriftHostDirectory(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+	hostDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDirectory, "marker"), []byte("from the host"), 0o644); err != nil {
+		t.Fatalf("failed to write a file into the host directory: %s", err)
+	}
+	escapedHostDirectory := strings.ReplaceAll(hostDirectory, "\\", "\\\\")
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftHostDirectoryConfig"), escapedHostDirectory, escapedHostDirectory)
+
+	testCheck := func(*terraform.State) error {
+		destinations := map[string]container.MountPoint{}
+		for _, mountPoint := range c.Mounts {
+			destinations[mountPoint.Destination] = mountPoint
+		}
+
+		for _, destination := range []string{"/mnt/bind", "/vol/host"} {
+			mountPoint, ok := destinations[destination]
+			if !ok {
+				return fmt.Errorf("Mount %s not found: %v", destination, c.Mounts)
+			}
+			// the last element of the path is the same in the machine of the engine
+			if filepath.Base(hostDirectory) != path.Base(mountPoint.Source) {
+				return fmt.Errorf("Bad mount %s, expected the directory %s: %v", destination, hostDirectory, mountPoint)
+			}
+		}
+		if !destinations["/mnt/bind"].RW || destinations["/vol/host"].RW {
+			return fmt.Errorf("Bad mounts, expected /mnt/bind to be writable and /vol/host to be read-only: %v", c.Mounts)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "1"),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "mounts.*", map[string]string{"source": hostDirectory}),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "volumes.*", map[string]string{"host_path": hostDirectory}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "mounts.*", map[string]string{"source": hostDirectory}),
 				),
 			},
 			{
