@@ -561,7 +561,7 @@ func podmanMountPointMatches(configured mount.Mount, mountPoint container.MountP
 			return false
 		}
 	case mount.TypeBind:
-		if path.Clean(configured.Source) != path.Clean(mountPoint.Source) {
+		if path.Clean(configured.Source) != path.Clean(mountPoint.Source) && podmanMachinePath(configured.Source) != path.Clean(mountPoint.Source) {
 			return false
 		}
 		if configured.BindOptions != nil && configured.BindOptions.Propagation != "" && configured.BindOptions.Propagation != mountPoint.Propagation {
@@ -570,6 +570,22 @@ func podmanMountPointMatches(configured mount.Mount, mountPoint container.MountP
 	}
 
 	return true
+}
+
+// podmanMachinePath returns the path of a directory of a Windows host in the Podman machine,
+// e.g. '/mnt/c/Users/me/data' for 'C:\Users\me\data' or 'C:/Users/me/data'. Podman translates the
+// source of a bind mount like this and reports the translated path. It returns an empty path
+// for everything which is not an absolute path of Windows.
+func podmanMachinePath(hostPath string) string {
+	if len(hostPath) < 3 || hostPath[1] != ':' || (hostPath[2] != '\\' && hostPath[2] != '/') {
+		return ""
+	}
+	drive := hostPath[0] | 0x20 // lower case
+	if drive < 'a' || drive > 'z' {
+		return ""
+	}
+
+	return path.Clean("/mnt/" + string(drive) + strings.ReplaceAll(hostPath[2:], `\`, "/"))
 }
 
 const (

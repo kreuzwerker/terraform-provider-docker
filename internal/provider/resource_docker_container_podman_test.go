@@ -461,6 +461,11 @@ func TestPodmanContainerMounts(t *testing.T) {
 	anonymousPoint := container.MountPoint{Type: mount.TypeVolume, Name: "e1da1a58059638dda47ba53e81a53d9bb6fffbb1dd45891ec6b74cd8c0af5057", Destination: "/anon", RW: true}
 	unrelatedPoint := container.MountPoint{Type: mount.TypeVolume, Name: "from-volumes-attribute", Destination: "/data", RW: true}
 
+	windowsBindMount := mount.Mount{Type: mount.TypeBind, Source: `C:\Users\me\data`, Target: "/windows"}
+	windowsBindPoint := container.MountPoint{Type: mount.TypeBind, Source: "/mnt/c/Users/me/data", Destination: "/windows", RW: true, Propagation: mount.PropagationRPrivate}
+	otherWindowsBindPoint := windowsBindPoint
+	otherWindowsBindPoint.Source = "/mnt/d/Users/me/data"
+
 	readWriteVolumePoint := volumePoint
 	readWriteVolumePoint.RW = true
 	otherBindPoint := bindPoint
@@ -480,6 +485,18 @@ func TestPodmanContainerMounts(t *testing.T) {
 			reported:   []container.MountPoint{unrelatedPoint, anonymousPoint, bindPoint, volumePoint},
 			tmpfs:      map[string]string{"/mtmp": "size=1048576,mode=777,rw,rprivate,nosuid,nodev,tmpcopyup"},
 			want:       []mount.Mount{volumeMount, bindMount, anonymousMount, tmpfsMount},
+		},
+		{
+			name:       "directory of a windows host as it is mounted in the podman machine",
+			configured: []mount.Mount{windowsBindMount},
+			reported:   []container.MountPoint{windowsBindPoint},
+			want:       []mount.Mount{windowsBindMount},
+		},
+		{
+			name:       "another directory of a windows host",
+			configured: []mount.Mount{windowsBindMount},
+			reported:   []container.MountPoint{otherWindowsBindPoint},
+			want:       []mount.Mount{{Type: mount.TypeBind, Source: "/mnt/d/Users/me/data", Target: "/windows", ReadOnly: false}},
 		},
 		{
 			name:       "not mounted",
@@ -505,6 +522,26 @@ func TestPodmanContainerMounts(t *testing.T) {
 				t.Fatalf("expected %#v, got %#v", test.want, got)
 			}
 		})
+	}
+}
+
+func TestPodmanMachinePath(t *testing.T) {
+	tests := map[string]string{
+		`C:\Users\me\data`:  "/mnt/c/Users/me/data",
+		`C:\Users\me\data\`: "/mnt/c/Users/me/data",
+		"C:/Users/me/data":  "/mnt/c/Users/me/data",
+		`d:\`:               "/mnt/d",
+		"/home/me/data":     "",
+		"data":              "",
+		"C:data":            "",
+		`1:\data`:           "",
+		"":                  "",
+	}
+
+	for hostPath, want := range tests {
+		if got := podmanMachinePath(hostPath); got != want {
+			t.Errorf("podmanMachinePath(%q) = %q, want %q", hostPath, got, want)
+		}
 	}
 }
 
