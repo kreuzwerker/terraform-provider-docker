@@ -362,16 +362,35 @@ func TestDiscoverDefaultHost(t *testing.T) {
 		},
 		{
 			name:     "Should use DOCKER_HOST first on windows",
+			sockets:  []string{dockerSocket, rootfulSocket},
 			env:      map[string]string{"DOCKER_HOST": "tcp://docker:2375"},
 			goos:     "windows",
 			expected: "tcp://docker:2375",
 		},
 		{
-			name:     "Should use the named pipe on windows",
-			sockets:  []string{runtimeSocket, userSocket, rootfulSocket},
+			name:     "Should use the named pipe of docker on windows if it exists",
+			sockets:  []string{dockerSocket, rootfulSocket},
 			env:      map[string]string{"CONTAINER_HOST": "tcp://podman:8080"},
 			goos:     "windows",
-			expected: "npipe:////./pipe/docker_engine",
+			expected: "npipe://%s/docker.sock",
+		},
+		{
+			name:     "Should use CONTAINER_HOST on windows if the named pipe of docker does not exist",
+			sockets:  []string{rootfulSocket},
+			env:      map[string]string{"CONTAINER_HOST": "tcp://podman:8080"},
+			goos:     "windows",
+			expected: "tcp://podman:8080",
+		},
+		{
+			name:     "Should use the named pipe of podman on windows if the one of docker does not exist",
+			sockets:  []string{rootfulSocket},
+			goos:     "windows",
+			expected: "npipe://%s/rootful/podman/podman.sock",
+		},
+		{
+			name:     "Should fall back to the named pipe of docker on windows if nothing exists",
+			goos:     "windows",
+			expected: "npipe://%s/docker.sock",
 		},
 		{
 			name:     "Should use the docker socket if it exists",
@@ -467,6 +486,42 @@ func TestDiscoverDefaultHost(t *testing.T) {
 			}
 			if actual != expected {
 				t.Fatalf("Expected %s, got %s", expected, actual)
+			}
+		})
+	}
+}
+
+func TestHostFromPath(t *testing.T) {
+	testCases := []struct {
+		name     string
+		goos     string
+		path     string
+		expected string
+	}{
+		{
+			name:     "Should return a unix socket address",
+			goos:     "linux",
+			path:     "/var/run/docker.sock",
+			expected: "unix:///var/run/docker.sock",
+		},
+		{
+			name:     "Should return the address of the named pipe of docker on windows",
+			goos:     "windows",
+			path:     defaultDockerPipeWindows,
+			expected: "npipe:////./pipe/docker_engine",
+		},
+		{
+			name:     "Should return the address of the named pipe of podman on windows",
+			goos:     "windows",
+			path:     defaultPodmanPipeWindows,
+			expected: "npipe:////./pipe/podman-machine-default",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if actual := hostFromPath(tc.goos, tc.path); actual != tc.expected {
+				t.Fatalf("Expected %s, got %s", tc.expected, actual)
 			}
 		})
 	}

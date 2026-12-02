@@ -70,14 +70,17 @@ Set the `host` explicitly as shown above, or export `DOCKER_HOST`, e.g.
 If neither `host` nor a `context` is configured, the provider looks for the engine in this order and uses the first match:
 
 1. the `DOCKER_HOST` environment variable
-2. on Windows, the named pipe of Docker `npipe:////./pipe/docker_engine`
-3. the socket of Docker `/var/run/docker.sock`, if it exists
-4. the `CONTAINER_HOST` environment variable of Podman
-5. the rootless Podman socket `$XDG_RUNTIME_DIR/podman/podman.sock`, if it exists
-6. the rootless Podman socket `/run/user/<uid>/podman/podman.sock`, if it exists
-7. the rootful Podman socket `/run/podman/podman.sock`, if it exists
+2. the socket of Docker `/var/run/docker.sock`, if it exists
+3. the `CONTAINER_HOST` environment variable of Podman
+4. the rootless Podman socket `$XDG_RUNTIME_DIR/podman/podman.sock`, if it exists
+5. the rootless Podman socket `/run/user/<uid>/podman/podman.sock`, if it exists
+6. the rootful Podman socket `/run/podman/podman.sock`, if it exists
 
 If nothing is found, `unix:///var/run/docker.sock` is used as before.
+
+On Windows the named pipe of Docker `npipe:////./pipe/docker_engine` takes the place of the socket of Docker,
+and the named pipe of the default Podman machine `npipe:////./pipe/podman-machine-default` the place of the Podman sockets.
+Set the `host` for a Podman machine with another name.
 
 -> **Note**
 Docker takes precedence, so existing setups keep working when Podman is installed next to Docker.
