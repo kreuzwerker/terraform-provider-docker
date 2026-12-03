@@ -64,7 +64,7 @@ When using a remote host, the daemon configuration on the remote host can apply 
 The provider also works with [Podman](https://podman.io/) through its Docker compatible API.
 Podman is detected automatically when the provider connects, so there is no setting to switch it on:
 point the provider to the socket of Podman instead of the one of Docker.
-The provider is tested against Podman 4.9 and 5.7 on Linux, both rootless and rootful, and against Podman 6.2 in the Podman machine on Windows.
+The provider is tested against Podman 4.9, 5.7 and 6.2 on Linux, both rootless and rootful, and against Podman 6.2 in the Podman machine on Windows.
 
 ```terraform
 terraform {
@@ -223,6 +223,8 @@ does not show a diff on Podman afterwards. Keep the following in mind:
   for example `log_driver`, `runtime`, `ipc_mode`, `stop_signal` or `shm_size`.
 - **Import**: after `terraform import` of a `docker_container` the `image` is the image ID. Settings which Podman does not report, like
   the ignored network settings above, are missing in the state of an imported `docker_network`.
+- **SELinux**: on hosts which enforce SELinux, like Fedora, a container may not read or write a directory of the host which is mounted
+  with a `volumes` block, until the directory is relabelled with `selinux_relabel`. A device of the host may be denied by the policy as well.
 - **API version**: Podman implements the version 1.41 of the Docker API, since Podman 6 the version 1.44. Arguments which need a newer version are not available,
   for example `platform` of the `docker_image_save` and `docker_image_load` actions.
 
