@@ -49,6 +49,7 @@ type fakeEngine struct {
 	versionCalls   atomic.Int32
 	versionPaths   sync.Map
 	versionStatus  atomic.Int32
+	closedPings    atomic.Int32
 	apiVersion     string
 	serverHeader   string
 	versionPayload string
@@ -67,6 +68,11 @@ func newFakeEngine(t *testing.T, apiVersion, serverHeader, versionPayload string
 		w.Header().Set("Server", engine.serverHeader)
 
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping") && engine.closedPings.Add(-1) >= 0:
+			// like a service which shuts down: the connection is closed without an answer
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
 		case strings.HasSuffix(r.URL.Path, "/_ping"):
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			_, _ = w.Write([]byte("OK"))
@@ -189,6 +195,29 @@ func TestEngineDetection(t *testing.T) {
 				t.Fatalf("Expected the version to be requested at %s, got %v", tc.expectedVersionPath, paths)
 			}
 		})
+	}
+}
+
+func TestMakeClientPingsAgainAfterClosedConnection(t *testing.T) {
+	ctx := context.Background()
+
+	// a socket activated Podman service which shuts down closes the connection once, the next one is answered
+	engine := newFakePodmanEngine(t)
+	engine.closedPings.Store(1)
+	providerConfig := engine.providerConfig(false)
+	if _, err := providerConfig.MakeClient(ctx, nil); err != nil {
+		t.Fatalf("Expected no error creating the client after one closed connection, got %s", err)
+	}
+	if !isPodman(ctx, providerConfig) {
+		t.Fatalf("Expected the engine to be detected as Podman")
+	}
+
+	// a server which keeps closing the connection is still reported
+	engine = newFakePodmanEngine(t)
+	engine.closedPings.Store(2)
+	_, err := engine.providerConfig(false).MakeClient(ctx, nil)
+	if err == nil || !strings.Contains(err.Error(), "Error pinging Docker server") {
+		t.Fatalf("Expected the ping error for a server which closes every connection, got %v", err)
 	}
 }
 
