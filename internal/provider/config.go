@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -112,6 +113,15 @@ func defaultPooledTransport() *http.Transport {
 	return transport
 }
 
+// isConnectionClosedError reports whether the server closed the connection without answering the request.
+func isConnectionClosedError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.HasSuffix(err.Error(), ": EOF")
+}
+
 // NewClient returns a new Docker client.
 func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData) (*client.Client, error) {
 	var dockerClient *client.Client
@@ -194,6 +204,12 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 		log.Printf("[DEBUG] Skipping Docker daemon check")
 	} else {
 		_, err = dockerClient.Ping(ctx)
+		if isConnectionClosedError(err) {
+			// A socket activated service, like the one of Podman, may accept the connection while it shuts
+			// down after being idle. The next connection starts it again.
+			log.Printf("[DEBUG] The connection was closed while pinging %s, trying again: %s", config.Host, err)
+			_, err = dockerClient.Ping(ctx)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("Error pinging Docker server, please make sure that %s is reachable and has a  '_ping' endpoint. Error: %s", config.Host, err)
 		}
