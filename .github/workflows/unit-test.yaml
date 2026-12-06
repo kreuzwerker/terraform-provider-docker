@@ -9,11 +9,11 @@ on:
 
 env:
   GOPROXY: https://proxy.golang.org,direct
-  GO_VERSION: "1.25.8"
+  GO_VERSION: "1.26.11"
 
 jobs:
   unit-test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7

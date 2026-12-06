@@ -20,13 +20,13 @@ on:
 env:
   GOPROXY: https://proxy.golang.org,direct
   DEBIAN_FRONTEND: noninteractive
-  GO_VERSION: "1.25.8"
+  GO_VERSION: "1.26.11"
   TESTSUITE_TIMEOUT: "720s"
 
 jobs:
   detect:
     name: Detect acc-test matrix
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     outputs:
       should_run: ${{ steps.compute.outputs.should_run }}
       matrix: ${{ steps.compute.outputs.matrix }}
@@ -202,7 +202,7 @@ jobs:
   acc-test:
     needs: [detect]
     if: ${{ needs.detect.outputs.should_run == 'true' }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
