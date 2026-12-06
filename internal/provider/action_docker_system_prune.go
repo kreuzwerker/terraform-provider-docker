@@ -7,6 +7,7 @@ import (
 
 	"github.com/docker/docker/api/types/build"
 	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/client"
 	"github.com/hashicorp/terraform-plugin-framework/action"
 	actionschema "github.com/hashicorp/terraform-plugin-framework/action/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -95,33 +96,31 @@ func (a *DockerSystemPruneAction) Invoke(ctx context.Context, req action.InvokeR
 		imageFilters.Add("dangling", "false")
 	}
 
-	client, err := a.providerConfig.MakeClient(ctx, nil)
+	dockerClient, err := a.providerConfig.MakeClient(ctx, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Docker client error", fmt.Sprintf("Unable to create Docker client: %s", err))
 		return
 	}
 
-	containerReport, err := client.ContainersPrune(ctx, pruneFilters)
+	containerReport, err := dockerClient.ContainersPrune(ctx, pruneFilters)
 	if err != nil {
 		resp.Diagnostics.AddError("Docker container prune failed", err.Error())
 		return
 	}
 
-	imageReport, err := client.ImagesPrune(ctx, imageFilters)
+	imageReport, err := dockerClient.ImagesPrune(ctx, imageFilters)
 	if err != nil {
 		resp.Diagnostics.AddError("Docker image prune failed", err.Error())
 		return
 	}
 
-	networkReport, err := client.NetworksPrune(ctx, pruneFilters)
+	networkReport, err := dockerClient.NetworksPrune(ctx, pruneFilters)
 	if err != nil {
 		resp.Diagnostics.AddError("Docker network prune failed", err.Error())
 		return
 	}
 
-	buildCacheReport, err := client.BuildCachePrune(ctx, build.CachePruneOptions{
-		Filters: pruneFilters,
-	})
+	buildCacheReport, err := pruneBuildCache(ctx, dockerClient, a.providerConfig.IsPodman(ctx), pruneFilters)
 	if err != nil {
 		resp.Diagnostics.AddError("Docker build cache prune failed", err.Error())
 		return
@@ -130,7 +129,7 @@ func (a *DockerSystemPruneAction) Invoke(ctx context.Context, req action.InvokeR
 	var volumeObjectsDeleted int
 	totalReclaimedBytes := containerReport.SpaceReclaimed + imageReport.SpaceReclaimed + buildCacheReport.SpaceReclaimed
 	if config.Volumes.ValueBool() {
-		volumeReport, volumeErr := client.VolumesPrune(ctx, pruneFilters)
+		volumeReport, volumeErr := dockerClient.VolumesPrune(ctx, pruneFilters)
 		if volumeErr != nil {
 			resp.Diagnostics.AddError("Docker volume prune failed", volumeErr.Error())
 			return
@@ -152,6 +151,19 @@ func (a *DockerSystemPruneAction) Invoke(ctx context.Context, req action.InvokeR
 			),
 		})
 	}
+}
+
+// pruneBuildCache prunes the build cache of the engine. Podman has neither a build cache of its own
+// nor the endpoint to prune one: the intermediate layers of its builds are images, which are removed
+// together with the other unused images.
+func pruneBuildCache(ctx context.Context, dockerClient *client.Client, podman bool, pruneFilters filters.Args) (*build.CachePruneReport, error) {
+	if podman {
+		return &build.CachePruneReport{}, nil
+	}
+
+	return dockerClient.BuildCachePrune(ctx, build.CachePruneOptions{
+		Filters: pruneFilters,
+	})
 }
 
 func parseSystemPruneFilterExpressions(items []string) (filters.Args, error) {

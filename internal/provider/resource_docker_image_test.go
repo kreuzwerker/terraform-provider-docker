@@ -3,9 +3,9 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -129,11 +129,20 @@ func TestAccDockerImage_basic(t *testing.T) {
 	// run a Docker container which refers the Docker image to test "force_remove" option
 	containerName := "test-docker-image-force-remove"
 	ctx := context.Background()
-	if err := exec.Command("docker", "run", "--rm", "-d", "--name", containerName, "alpine:3.16.0", "tail", "-f", "/dev/null").Run(); err != nil {
+	if err := testAccContainerCLI(t, "run", "--rm", "-d", "--name", containerName, "alpine:3.16.0", "tail", "-f", "/dev/null").Run(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := exec.Command("docker", "stop", containerName).Run(); err != nil {
+		// removing the image forcibly must neither stop nor remove the container which uses it
+		output, err := testAccContainerCLI(t, "inspect", "--format", "{{.State.Running}}", containerName).Output()
+		if err != nil {
+			t.Errorf("the Docker container %s does not exist anymore after its image was removed: %v", containerName, err)
+			return
+		}
+		if strings.TrimSpace(string(output)) != "true" {
+			t.Errorf("the Docker container %s is not running anymore after its image was removed", containerName)
+		}
+		if err := testAccContainerCLI(t, "stop", containerName).Run(); err != nil {
 			t.Logf("failed to stop the Docker container %s: %v", containerName, err)
 		}
 	}()
@@ -158,6 +167,162 @@ func TestAccDockerImage_basic(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestAccDockerImage_noDrift proves that images which are referred to by a short name, by a
+// fully qualified name and which are built locally do not show a diff after they were applied,
+// no matter how the engine spells their names, and that the triggers replace them.
+func TestAccDockerImage_noDrift(t *testing.T) {
+	ctx := context.Background()
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+	config := func(trigger string) string {
+		return fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageNoDrift"), trigger, buildContext, trigger)
+	}
+
+	var shortImageID, builtImageID string
+	rememberImageIDs := func(s *terraform.State) error {
+		shortImageID = s.RootModule().Resources["docker_image.short"].Primary.Attributes["image_id"]
+		builtImageID = s.RootModule().Resources["docker_image.built"].Primary.Attributes["image_id"]
+		return nil
+	}
+	checks := resource.ComposeTestCheckFunc(
+		// the digest of the manifest list in the spelling of the configured name, on every engine
+		resource.TestCheckResourceAttr("docker_image.short", "repo_digest", "busybox@sha256:e8e5cca392e3cf056fcdb3093e7ac2bf83fcf28b3bcf5818fe8ae71cf360c231"),
+		resource.TestCheckResourceAttr("data.docker_image.short", "repo_digest", "busybox@sha256:e8e5cca392e3cf056fcdb3093e7ac2bf83fcf28b3bcf5818fe8ae71cf360c231"),
+		resource.TestMatchResourceAttr("docker_image.short", "image_id", regexp.MustCompile(`^sha256:[A-Fa-f0-9]+$`)),
+		resource.TestCheckResourceAttrPair("data.docker_image.short", "id", "docker_image.short", "image_id"),
+		resource.TestMatchResourceAttr("docker_image.qualified", "repo_digest", regexp.MustCompile(`^(docker\.io/library/)?alpine@sha256:[A-Fa-f0-9]+$`)),
+		resource.TestMatchResourceAttr("docker_image.built", "image_id", regexp.MustCompile(`^sha256:[A-Fa-f0-9]+$`)),
+		resource.TestCheckResourceAttrPair("data.docker_image.built", "id", "docker_image.built", "image_id"),
+	)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		CheckDestroy: func(state *terraform.State) error {
+			return testAccDockerImageDestroy(ctx, state)
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("1"),
+				Check:  resource.ComposeTestCheckFunc(checks, rememberImageIDs),
+			},
+			{
+				Config:             config("1"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+			{
+				// changing the triggers pulls and builds the images again
+				Config: config("2"),
+				Check: resource.ComposeTestCheckFunc(
+					checks,
+					func(s *terraform.State) error {
+						if imageID := s.RootModule().Resources["docker_image.short"].Primary.Attributes["image_id"]; imageID != shortImageID {
+							return fmt.Errorf("expected the pulled image to keep the ID %s, got %s", shortImageID, imageID)
+						}
+						if imageID := s.RootModule().Resources["docker_image.built"].Primary.Attributes["image_id"]; imageID == "" || builtImageID == "" {
+							return fmt.Errorf("expected the built image to have an ID, got '%s' after '%s'", imageID, builtImageID)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:             config("2"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: false,
+			},
+		},
+	})
+}
+
+// TestAccDockerImage_legacyBuilderSecretsOnPodman proves that the user gets a clear error instead
+// of an image without the secrets: the build endpoint of Podman has no BuildKit session.
+func TestAccDockerImage_legacyBuilderSecretsOnPodman(t *testing.T) {
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfNotPodman(t)
+		},
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageLegacyBuilderSecrets"), buildContext),
+				ExpectError: regexp.MustCompile(`build secrets are not supported by the legacy builder on Podman`),
+			},
+		},
+	})
+}
+
+// TestAccDockerImage_legacyBuilderUnsupportedOptionsOnPodman proves that the user gets a clear error
+// for the build options the build endpoint of Podman cannot read from the Docker client or ignores,
+// instead of the "failed to parse query parameter" answer of the engine or an image which was
+// built in another way than configured.
+func TestAccDockerImage_legacyBuilderUnsupportedOptionsOnPodman(t *testing.T) {
+	wd, _ := os.Getwd()
+	buildContext := strings.ReplaceAll(filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context"), "\\", "\\\\")
+
+	steps := []resource.TestStep{}
+	for _, option := range []struct {
+		attribute string
+		config    string
+	}{
+		{"ulimit", "ulimit {\n      name = \"nofile\"\n      soft = 1024\n      hard = 2048\n    }"},
+		{"extra_hosts", `extra_hosts = ["registry.local:10.0.0.1"]`},
+		{"security_opt", `security_opt = ["seccomp=unconfined"]`},
+		{"remote_context", `remote_context = "https://github.com/kreuzwerker/terraform-provider-docker.git"`},
+		{`network_mode = "none"`, `network_mode = "none"`},
+	} {
+		steps = append(steps, resource.TestStep{
+			Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testAccDockerImageLegacyBuilderUnsupported"), buildContext, option.config),
+			// Terraform may wrap the message
+			ExpectError: regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(fmt.Sprintf("'%s' is not supported by the legacy builder on Podman", option.attribute)), " ", `\s+`)),
+		})
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfNotPodman(t)
+		},
+		ProviderFactories: providerFactories,
+		Steps:             steps,
+	})
+}
+
+func TestDecodeBuildMessages_keepsOutputOfFailedBuild(t *testing.T) {
+	body := `{"stream":"STEP 1/2: FROM busybox\n"}
+{"stream":"STEP 2/2: RUN exit 3\n"}
+{"stream":"error running container: the requested cgroup controller is not available\n"}
+{"errorDetail":{"message":"building at STEP \"RUN exit 3\": exit status 3"},"error":"building at STEP \"RUN exit 3\": exit status 3"}
+`
+	output, err := decodeBuildMessages(dockerBuildTypes.ImageBuildResponse{Body: io.NopCloser(strings.NewReader(body))})
+	if err == nil || !strings.Contains(err.Error(), `building at STEP "RUN exit 3": exit status 3`) {
+		t.Fatalf("expected the error of the build, got: %v", err)
+	}
+	for _, line := range []string{"STEP 2/2: RUN exit 3", "the requested cgroup controller is not available"} {
+		if !strings.Contains(output, line) {
+			t.Fatalf("expected the build output to contain '%s', got: %s", line, output)
+		}
+	}
+}
+
+func TestDecodeBuildMessages_successfulBuild(t *testing.T) {
+	body := `{"stream":"STEP 1/1: FROM busybox\n"}
+{"stream":"Successfully built 0123456789ab\n"}
+`
+	output, err := decodeBuildMessages(dockerBuildTypes.ImageBuildResponse{Body: io.NopCloser(strings.NewReader(body))})
+	if err != nil {
+		t.Fatalf("expected no error, got: %s", err)
+	}
+	if !strings.Contains(output, "Successfully built 0123456789ab") {
+		t.Fatalf("expected the build output, got: %s", output)
+	}
 }
 
 func TestAccDockerImage_private(t *testing.T) {
@@ -487,7 +652,7 @@ func TestAccDockerImage_buildx_buildlog(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageBuildxBuildLog"), buildLogPath),
+				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageBuildxBuildLog"), strings.ReplaceAll(buildLogPath, "\\", "\\\\")),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestMatchResourceAttr("docker_image.test", "name", contentDigestRegexp),
 					testCheckBuildLog,
@@ -599,6 +764,44 @@ func TestAccDockerImageResource_build(t *testing.T) {
 		},
 	})
 }
+
+// TestAccDockerImage_buildUlimits builds an image whose Dockerfile fails unless the ulimits of
+// the build block are applied to its RUN instructions.
+func TestAccDockerImage_buildUlimits(t *testing.T) {
+	buildContext := t.TempDir()
+	dockerfile := "FROM busybox:1.35.0\nRUN test \"$(ulimit -Sn):$(ulimit -Hn)\" = \"1024:2048\"\n"
+	if err := os.WriteFile(filepath.Join(buildContext, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
+		t.Fatalf("failed to write Dockerfile: %s", err)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "docker_image" "test" {
+  name = "tftest-image-ulimits:1.0"
+  build {
+    context  = "%s"
+    no_cache = true
+
+    ulimit {
+      name = "nofile"
+      soft = 1024
+      hard = 2048
+    }
+  }
+}
+`, strings.ReplaceAll(buildContext, "\\", "\\\\")),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet("docker_image.test", "image_id"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerImageResource_buildxCacheFromCacheTo(t *testing.T) {
 	wd, _ := os.Getwd()
 	context := strings.ReplaceAll((filepath.Join(wd, "..", "..", "scripts", "testing", "docker_registry_image_context")), "\\", "\\\\")
@@ -941,7 +1144,7 @@ func TestResolveDockerfilePath(t *testing.T) {
 				},
 				Steps: []resource.TestStep{
 					{
-						Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageDockerfileInsideContext"), tt.context, tt.dockerfile),
+						Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_image", "testDockerImageDockerfileInsideContext"), strings.ReplaceAll(tt.context, "\\", "\\\\"), strings.ReplaceAll(tt.dockerfile, "\\", "\\\\")),
 						Check: resource.ComposeTestCheckFunc(
 							resource.TestMatchResourceAttr("docker_image.backend", "name", regexp.MustCompile(`\Aempty:latest\z`)),
 						),

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/docker/docker/api/types/network"
@@ -23,6 +24,10 @@ func TestAccDockerNetwork_basic(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccNetwork(resourceName, &n),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkConfig"),
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      resourceName,
@@ -50,10 +55,15 @@ func TestAccDockerNetwork_full(t *testing.T) {
 			return fmt.Errorf("Network EnableIPv6 is wrong: %v", n.EnableIPv6)
 		}
 
+		// Podman always reports its IPAM driver as an option and the gateway it generated
+		expectedGateway := ""
+		if testAccIsPodman(t) {
+			expectedGateway = "10.0.1.1"
+		}
 		if n.IPAM.Driver == "" ||
-			n.IPAM.Options != nil ||
+			(n.IPAM.Options != nil && !testAccIsPodman(t)) ||
 			len(n.IPAM.Config) != 1 ||
-			n.IPAM.Config[0].Gateway != "" ||
+			n.IPAM.Config[0].Gateway != expectedGateway ||
 			n.IPAM.Config[0].IPRange != "" ||
 			n.IPAM.Config[0].AuxAddress != nil ||
 			n.IPAM.Config[0].Subnet != "10.0.1.0/24" ||
@@ -109,6 +119,10 @@ func TestAccDockerNetwork_full(t *testing.T) {
 					testAccNetwork(resourceName, &n),
 					testCheckNetworkInspect,
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkConfigFull"),
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      resourceName,
@@ -173,6 +187,10 @@ func TestAccDockerNetwork_internal(t *testing.T) {
 				),
 			},
 			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkInternalConfig"),
+				PlanOnly: true,
+			},
+			{
 				ResourceName:      resourceName,
 				ImportState:       true,
 				ImportStateVerify: true,
@@ -202,20 +220,31 @@ func TestAccDockerNetwork_attachable(t *testing.T) {
 				Config: loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkAttachableConfig"),
 				Check: resource.ComposeTestCheckFunc(
 					testAccNetwork(resourceName, &n),
-					testAccNetworkAttachable(&n, true),
+					testAccNetworkAttachable(t, &n, true),
+					resource.TestCheckResourceAttr(resourceName, "attachable", "true"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkAttachableConfig"),
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      resourceName,
 				ImportState:       true,
 				ImportStateVerify: true,
+				// Podman does not report 'attachable', so it cannot be imported
+				ImportStateVerifyIgnore: podmanNetworkImportIgnore(t, "attachable"),
 			},
 		},
 	})
 }
 
-func testAccNetworkAttachable(network *network.Inspect, attachable bool) resource.TestCheckFunc {
+func testAccNetworkAttachable(t *testing.T, network *network.Inspect, attachable bool) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
+		// Podman ignores 'attachable': containers can always be attached to a network
+		if testAccIsPodman(t) {
+			return nil
+		}
 		if network.Attachable != attachable {
 			return fmt.Errorf("Bad value for attribute 'attachable': %t", network.Attachable)
 		}
@@ -230,6 +259,7 @@ func TestAccDockerNetwork_ingress(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
 			testAccPreCheck(t)
+			skipIfPodman(t, podmanNoSwarmReason)
 			// as we join the swarm an ingress network is created by default
 			// As only one can exist, we remove it for the test
 			removeSwarmIngressNetwork(ctx, t)
@@ -311,6 +341,10 @@ func TestAccDockerNetwork_ipv4(t *testing.T) {
 					testAccNetwork(resourceName, &n),
 					testAccNetworkIPv4(&n, true),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkIPv4Config"),
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      resourceName,
@@ -396,9 +430,193 @@ func TestAccDockerNetwork_labels(t *testing.T) {
 				),
 			},
 			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkLabelsConfig"),
+				PlanOnly: true,
+			},
+			{
 				ResourceName:      resourceName,
 				ImportState:       true,
 				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// podmanNetworkImportIgnore returns the attributes to ignore when an imported network is
+// verified on Podman, because Podman does not report them. On Docker nothing is ignored.
+func podmanNetworkImportIgnore(t *testing.T, attributes ...string) []string {
+	t.Helper()
+
+	// without TF_ACC the test is skipped and no engine is available
+	if os.Getenv(resource.EnvTfAcc) == "" || !testAccIsPodman(t) {
+		return nil
+	}
+
+	return attributes
+}
+
+func TestAccDockerNetwork_noDrift(t *testing.T) {
+	var n network.Inspect
+	resourceName := "docker_network.foo"
+	config := loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkNoDriftConfig")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccNetwork(resourceName, &n),
+					resource.TestCheckResourceAttr(resourceName, "driver", "bridge"),
+					resource.TestCheckResourceAttr(resourceName, "scope", "local"),
+					resource.TestCheckResourceAttr(resourceName, "internal", "true"),
+					resource.TestCheckResourceAttr(resourceName, "ipam_driver", "default"),
+					resource.TestCheckResourceAttr(resourceName, "ipam_options.%", "0"),
+					resource.TestCheckResourceAttr(resourceName, "options.%", "1"),
+					resource.TestCheckResourceAttr(resourceName, "options.com.docker.network.driver.mtu", "1400"),
+					resource.TestCheckResourceAttr(resourceName, "ipam_config.#", "1"),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "ipam_config.*", map[string]string{
+						"subnet":            "10.0.20.0/24",
+						"gateway":           "10.0.20.1",
+						"ip_range":          "10.0.20.128/25",
+						"aux_address.%":     "1",
+						"aux_address.host1": "10.0.20.5",
+					}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				ResourceName:      resourceName,
+				ImportState:       true,
+				ImportStateVerify: true,
+				// Podman reports neither the Docker name of an option nor the IP range and the auxiliary addresses
+				ImportStateVerifyIgnore: podmanNetworkImportIgnore(t, "options", "ipam_config"),
+			},
+		},
+	})
+}
+
+func TestAccDockerNetwork_podmanGeneratedIPAM(t *testing.T) {
+	var n network.Inspect
+	config := loadTestConfiguration(t, RESOURCE, "docker_network", "testAccDockerNetworkPodmanGeneratedIPAMConfig")
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t); skipIfNotPodman(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccNetwork("docker_network.dualstack", &n),
+					resource.TestCheckResourceAttr("docker_network.dualstack", "ipv6", "true"),
+					resource.TestCheckResourceAttr("docker_network.ipv6_subnet", "ipv6", "false"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the applied state of 'ipam_config' is the configured one, podman's answer is only read with a refresh
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					// podman generates the missing IPv6 subnet and the gateways
+					resource.TestCheckResourceAttr("docker_network.dualstack", "ipv6", "true"),
+					resource.TestCheckResourceAttr("docker_network.dualstack", "ipam_config.#", "2"),
+					resource.TestCheckTypeSetElemNestedAttrs("docker_network.dualstack", "ipam_config.*", map[string]string{
+						"subnet":  "10.0.21.0/24",
+						"gateway": "10.0.21.1",
+					}),
+					// podman enables IPv6 on its own for an IPv6 subnet
+					resource.TestCheckResourceAttr("docker_network.ipv6_subnet", "ipv6", "false"),
+					resource.TestCheckResourceAttr("docker_network.ipv6_subnet", "ipam_config.#", "1"),
+					resource.TestCheckTypeSetElemNestedAttrs("docker_network.ipv6_subnet", "ipam_config.*", map[string]string{
+						"subnet":  "fd00:21::/64",
+						"gateway": "fd00:21::1",
+					}),
+					// podman generates the subnet and reports its IPAM driver as an option
+					resource.TestCheckResourceAttr("docker_network.generated", "ipam_config.#", "1"),
+					resource.TestCheckResourceAttr("docker_network.generated", "ipam_options.%", "0"),
+					resource.TestCheckResourceAttr("docker_network.generated", "options.%", "0"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				ResourceName:      "docker_network.dualstack",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// An imported network has the state podman reports: generated gateways and subnets and the
+// podman names of the options. The configuration which created the network must still match.
+func TestAccDockerNetwork_podmanImportNoDrift(t *testing.T) {
+	ctx := context.Background()
+	networkName := "tf-test-network-podman-import"
+	config := fmt.Sprintf(`
+		resource "docker_network" "foo" {
+			name = "%s"
+			ipv6 = true
+
+			options = {
+				"com.docker.network.driver.mtu" = "1400"
+			}
+
+			ipam_config {
+				subnet = "10.0.22.0/24"
+			}
+		}
+	`, networkName)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t); skipIfNotPodman(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					client, err := testAccProvider.Meta().(*ProviderConfig).MakeClient(ctx, nil)
+					if err != nil {
+						t.Fatalf("failed to create Docker client: %v", err)
+					}
+					enableIPv6 := true
+					_, err = client.NetworkCreate(ctx, networkName, network.CreateOptions{
+						EnableIPv6: &enableIPv6,
+						Options:    map[string]string{"com.docker.network.driver.mtu": "1400"},
+						IPAM: &network.IPAM{
+							Driver: "default",
+							Config: []network.IPAMConfig{{Subnet: "10.0.22.0/24"}},
+						},
+					})
+					if err != nil {
+						t.Fatalf("failed to create the network to import: %v", err)
+					}
+				},
+				Config:             config,
+				ResourceName:       "docker_network.foo",
+				ImportState:        true,
+				ImportStateId:      networkName,
+				ImportStatePersist: true,
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_network.foo", "name", networkName),
+					resource.TestCheckResourceAttr("docker_network.foo", "options.mtu", "1400"),
+					resource.TestCheckResourceAttr("docker_network.foo", "ipam_config.#", "2"),
+				),
 			},
 		},
 	})

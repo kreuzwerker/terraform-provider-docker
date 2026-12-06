@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"os/user"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -33,6 +32,49 @@ type frameworkProviderModel struct {
 	CertPath                 types.String `tfsdk:"cert_path"`
 	DisableDockerDaemonCheck types.Bool   `tfsdk:"disable_docker_daemon_check"`
 	RegistryAuth             types.Set    `tfsdk:"registry_auth"`
+}
+
+type frameworkRegistryAuthModel struct {
+	Address           types.String `tfsdk:"address"`
+	Username          types.String `tfsdk:"username"`
+	Password          types.String `tfsdk:"password"`
+	ConfigFile        types.String `tfsdk:"config_file"`
+	ConfigFileContent types.String `tfsdk:"config_file_content"`
+	AuthDisabled      types.Bool   `tfsdk:"auth_disabled"`
+}
+
+// frameworkRegistryAuthList converts the registry_auth blocks into the form of the SDK v2
+// provider and applies the defaults of its schema, so both providers resolve the
+// credentials with registryAuthListToAuthConfigs.
+func frameworkRegistryAuthList(registryAuths []frameworkRegistryAuthModel) []interface{} {
+	authList := make([]interface{}, 0, len(registryAuths))
+	for _, registryAuth := range registryAuths {
+		username := registryAuth.Username.ValueString()
+		if registryAuth.Username.IsNull() {
+			username = os.Getenv("DOCKER_REGISTRY_USER")
+		}
+
+		password := registryAuth.Password.ValueString()
+		if registryAuth.Password.IsNull() {
+			password = os.Getenv("DOCKER_REGISTRY_PASS")
+		}
+
+		configFile := registryAuth.ConfigFile.ValueString()
+		if registryAuth.ConfigFile.IsNull() {
+			configFile = defaultRegistryAuthConfigFile()
+		}
+
+		authList = append(authList, map[string]interface{}{
+			"address":             registryAuth.Address.ValueString(),
+			"username":            username,
+			"password":            password,
+			"config_file":         configFile,
+			"config_file_content": registryAuth.ConfigFileContent.ValueString(),
+			"auth_disabled":       registryAuth.AuthDisabled.ValueBool(),
+		})
+	}
+
+	return authList
 }
 
 // frameworkProvider is the provider implementation using the Plugin Framework.
@@ -65,7 +107,7 @@ func (p *frameworkProvider) Schema(ctx context.Context, req provider.SchemaReque
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
-				MarkdownDescription: "The Docker daemon address. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows.",
+				MarkdownDescription: "The address of the Docker daemon or the Podman API service. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows. If the socket of Docker is not found, the socket of Podman is used.",
 				Optional:            true,
 			},
 			"context": schema.StringAttribute{
@@ -167,13 +209,7 @@ func (p *frameworkProvider) Configure(ctx context.Context, req provider.Configur
 	}
 
 	if host == "" {
-		if value := os.Getenv("DOCKER_HOST"); value != "" {
-			host = value
-		} else if runtime.GOOS == "windows" {
-			host = "npipe:////./pipe/docker_engine"
-		} else {
-			host = "unix:///var/run/docker.sock"
-		}
+		host = defaultHost()
 	}
 
 	sshOpts := make([]string, 0)
@@ -206,6 +242,24 @@ func (p *frameworkProvider) Configure(ctx context.Context, req provider.Configur
 		certPath = os.Getenv("DOCKER_CERT_PATH")
 	}
 
+	authConfigs := &AuthConfigs{}
+	if !config.RegistryAuth.IsNull() && !config.RegistryAuth.IsUnknown() {
+		var registryAuths []frameworkRegistryAuthModel
+		resp.Diagnostics.Append(config.RegistryAuth.ElementsAs(ctx, &registryAuths, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if len(registryAuths) > 0 {
+			var err error
+			authConfigs, err = registryAuthListToAuthConfigs(frameworkRegistryAuthList(registryAuths))
+			if err != nil {
+				resp.Diagnostics.AddError("Registry auth error", "Error loading registry auth config: "+err.Error())
+				return
+			}
+		}
+	}
+
 	providerConfig := &ProviderConfig{
 		DefaultConfig: &Config{
 			Host:                     host,
@@ -217,7 +271,7 @@ func (p *frameworkProvider) Configure(ctx context.Context, req provider.Configur
 			DisableDockerDaemonCheck: config.DisableDockerDaemonCheck.ValueBool(),
 		},
 		Hosts:       map[string]*sdkschema.ResourceData{},
-		AuthConfigs: &AuthConfigs{},
+		AuthConfigs: authConfigs,
 		clientCache: sync.Map{},
 	}
 

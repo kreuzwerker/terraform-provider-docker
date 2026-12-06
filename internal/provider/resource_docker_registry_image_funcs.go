@@ -51,7 +51,7 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 	log.Printf("[DEBUG] Creating docker image %s", name)
 	if value, ok := d.GetOk("build"); ok {
 		for _, rawBuild := range value.(*schema.Set).List() {
-			shouldReturn, d1 := buildImage(ctx, rawBuild, client, name)
+			shouldReturn, d1 := buildImage(ctx, rawBuild, client, name, isPodman(ctx, meta))
 			if shouldReturn {
 				return d1
 			}
@@ -73,7 +73,17 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 		}
 	}
 
-	if err := pushDockerRegistryImage(ctx, client, pushOpts, authConfig.Username, authConfig.Password); err != nil {
+	err = pushDockerRegistryImage(ctx, client, pushOpts, authConfig.Username, authConfig.Password)
+	if isUnreadableEngineError(err) && isPodman(ctx, meta) {
+		// Podman answered in a format the Docker client cannot read, so the push
+		// is repeated with a request which returns the reason of the failure.
+		log.Printf("[DEBUG] Could not read the error of Podman for the push of %s, pushing again: %s", pushOpts.FqName, err)
+		var registryAuth string
+		if registryAuth, err = encodeRegistryAuth(authConfig.Username, authConfig.Password); err == nil {
+			err = podmanImagePush(ctx, client, pushOpts.FqName, registryAuth)
+		}
+	}
+	if err != nil {
 		return diag.Errorf("Error pushing docker image: %s", err)
 	}
 
@@ -245,17 +255,29 @@ func createImageBuildOptions(buildOptions map[string]interface{}) build.ImageBui
 	return buildImageOptions
 }
 
+// encodeRegistryAuth returns the value of the 'X-Registry-Auth' header for the credentials.
+// It is empty if there is no username.
+func encodeRegistryAuth(username string, password string) (string, error) {
+	if username == "" {
+		return "", nil
+	}
+
+	auth := registry.AuthConfig{Username: username, Password: password}
+	authBytes, err := json.Marshal(auth)
+	if err != nil {
+		return "", fmt.Errorf("Error creating push options: %s", err)
+	}
+
+	return base64.URLEncoding.EncodeToString(authBytes), nil
+}
+
 func pushDockerRegistryImage(ctx context.Context, client *client.Client, pushOpts internalPushImageOptions, username string, password string) error {
 	pushOptions := image.PushOptions{}
-	if username != "" {
-		auth := registry.AuthConfig{Username: username, Password: password}
-		authBytes, err := json.Marshal(auth)
-		if err != nil {
-			return fmt.Errorf("Error creating push options: %s", err)
-		}
-		authBase64 := base64.URLEncoding.EncodeToString(authBytes)
-		pushOptions.RegistryAuth = authBase64
+	registryAuth, err := encodeRegistryAuth(username, password)
+	if err != nil {
+		return err
 	}
+	pushOptions.RegistryAuth = registryAuth
 
 	log.Printf("[DEBUG] Pushing image %s with options %#v", pushOpts.FqName, pushOptions)
 	out, err := client.ImagePush(ctx, pushOpts.FqName, pushOptions)

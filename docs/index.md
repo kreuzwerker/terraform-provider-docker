@@ -59,6 +59,202 @@ provider "docker" {
 
 When using a remote host, the daemon configuration on the remote host can apply default configuration to your resources when running `terraform apply`, for example by applying log options to containers. When running `terraform plan` the next time, it will show up as a diff. In such cases it is recommended to use the `ignore_changes` lifecycle meta-argument to ignore the changing attribute (See [this issue](https://github.com/kreuzwerker/terraform-provider-docker/issues/473) for more information).
 
+## Podman
+
+The provider also works with [Podman](https://podman.io/) through its Docker compatible API.
+Podman is detected automatically when the provider connects, so there is no setting to switch it on:
+point the provider to the socket of Podman instead of the one of Docker.
+The provider is tested against Podman 4.9, 5.7 and 6.2 on Linux, both rootless and rootful, and against Podman 6.2 in the Podman machine on Windows.
+
+```terraform
+terraform {
+  required_providers {
+    docker = {
+      source = "kreuzwerker/docker"
+    }
+  }
+}
+
+# Rootless Podman: the socket of the user with the uid 1000.
+# Use "unix:///run/podman/podman.sock" for rootful Podman.
+provider "docker" {
+  host = "unix:///run/user/1000/podman/podman.sock"
+}
+
+# Pulls the image
+resource "docker_image" "nginx" {
+  name = "docker.io/library/nginx:latest"
+}
+
+# Create a container
+resource "docker_container" "nginx" {
+  image = docker_image.nginx.image_id
+  name  = "nginx"
+
+  # Rootless Podman can only publish host ports starting with 1024 by default
+  ports {
+    internal = 80
+    external = 8080
+  }
+}
+```
+
+### Enabling the Podman socket
+
+Unlike Docker, Podman has no daemon which runs all the time. The API is served by a service, which
+has to be enabled once. With systemd it is started on demand as soon as something connects to the socket:
+
+```sh
+# rootless: the socket is $XDG_RUNTIME_DIR/podman/podman.sock, e.g. /run/user/1000/podman/podman.sock
+systemctl --user enable --now podman.socket
+# optional: keep the socket available when the user is not logged in
+loginctl enable-linger "$(id -un)"
+
+# rootful: the socket is /run/podman/podman.sock
+sudo systemctl enable --now podman.socket
+```
+
+On a machine without systemd, start the service yourself. It runs until it is stopped:
+
+```sh
+podman system service --time=0 unix:///run/user/1000/podman/podman.sock
+```
+
+`podman info --format '{{.Host.RemoteSocket.Path}}'` prints the socket of the current user.
+
+### Connecting to Podman
+
+Set the `host` explicitly as shown above, or export `DOCKER_HOST`, e.g.
+`export DOCKER_HOST=unix:///run/user/1000/podman/podman.sock`.
+
+If neither `host` nor a `context` is configured, the provider looks for the engine in this order and uses the first match:
+
+1. the `DOCKER_HOST` environment variable
+2. the socket of Docker `/var/run/docker.sock`, if it exists
+3. the `CONTAINER_HOST` environment variable of Podman
+4. the rootless Podman socket `$XDG_RUNTIME_DIR/podman/podman.sock`, if it exists
+5. the rootless Podman socket `/run/user/<uid>/podman/podman.sock`, if it exists
+6. the rootful Podman socket `/run/podman/podman.sock`, if it exists
+
+If nothing is found, `unix:///var/run/docker.sock` is used as before.
+
+On Windows the named pipe of Docker `npipe:////./pipe/docker_engine` takes the place of the socket of Docker,
+and the named pipe of the default Podman machine `npipe:////./pipe/podman-machine-default` the place of the Podman sockets.
+Set the `host` for a Podman machine with another name.
+
+-> **Note**
+Docker takes precedence, so existing setups keep working when Podman is installed next to Docker.
+On a machine which runs both, set `host` or `DOCKER_HOST` to use Podman.
+
+A remote Podman is reached with the `ssh` protocol like a remote Docker host:
+
+```terraform
+# The remote machine needs a `docker` command which forwards to Podman,
+# e.g. from the `podman-docker` package, and an enabled Podman socket for the user.
+provider "docker" {
+  host     = "ssh://user@remote-host:22"
+  ssh_opts = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+}
+```
+
+The provider runs `docker system dial-stdio` on the remote machine to reach the API, so the remote machine needs
+a `docker` command which forwards to Podman, for example from the `podman-docker` package of your distribution.
+The Podman socket of the user you log in with has to be enabled on the remote machine as described above.
+
+### Unsupported resources
+
+Podman has neither a swarm mode nor Docker plugins. The following resources and settings
+fail during `terraform plan` with an error like
+`docker_service is not supported when the provider is connected to Podman: swarm mode is unavailable`:
+
+- the `docker_service` resource
+- the `docker_config` resource
+- the `docker_plugin` resource and data source
+- `docker_network` with `driver = "overlay"` or `ingress = true`
+- `docker_volume` with a `cluster` block
+- `docker_container` with `gpus`, with a `runtime` other than the default OCI runtime of the engine and, before Podman 5, with `device_requests`.
+  Podman would accept these settings and ignore them. With Podman 5 a GPU is requested as a CDI device, e.g. `device_ids = ["nvidia.com/gpu=all"]` in a `device_requests` block.
+- `docker_container` with `link_local_ips`, `driver_opts` or `gw_priority` in a `networks_advanced` block, or with `volume_options` in a `mounts` block
+  (`no_copy`, `labels`, `driver_options`, `subpath` and a `driver_name` other than `local`). Podman would ignore these settings as well.
+  Create the volume with a `docker_volume` resource to set its driver, driver options and labels.
+- `docker_container` with a `start_interval` in its `healthcheck` block. Podman would ignore it as well and check the container
+  every `interval` during its start period.
+
+`docker_secret` is supported, because Podman has secrets of its own which do not need a swarm.
+
+### Behavioural differences
+
+The provider hides most differences between the engines, so a configuration which applies cleanly on Docker
+does not show a diff on Podman afterwards. Keep the following in mind:
+
+- **Image names**: Podman stores images under their fully qualified name, so `nginx` becomes `docker.io/library/nginx:latest`
+  and a locally built `myimage` becomes `localhost/myimage:latest`. The provider treats both spellings as the same image
+  and keeps the one of your configuration in the state. Insecure registries are configured in the
+  [`registries.conf`](https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md) of Podman instead of the `daemon.json` of Docker.
+- **Image builds**: `docker_image` and `docker_registry_image` build with buildx by default, which starts a BuildKit container on Podman.
+  That container does not allow `network_mode = "host"`, unless the build uses a `docker_buildx_builder`. Attestations cannot be loaded
+  into Podman, so `provenance` and `sbom` only accept a value which disables them.
+  With `use_legacy_builder` the image is built by Podman itself, where build `secrets`, `ulimit`, `extra_hosts`, `security_opt`
+  and `remote_context` are not available and the build containers always use the network of the host.
+  `force_remove` only untags an image which is still used by a container, like on Docker.
+- **Default network**: the default network of Podman is called `podman`. The API also reports it as `bridge`, so `network_mode = "bridge"`
+  keeps working, but the `network_data` of a container lists it with the name `podman`.
+- **Network modes**: besides the network modes of Docker, `network_mode` accepts the ones of Podman: `slirp4netns` and `pasta`, also with options
+  like `slirp4netns:mtu=1400`, and `private`. `pasta` is only available for rootless containers, `slirp4netns` was removed in Podman 6.
+- **Network settings**: Podman ignores `attachable`, `ipam_driver`, `ipam_options` and `aux_address` of `docker_network`.
+  Of the driver `options` it only knows the MTU (`com.docker.network.driver.mtu` or `mtu`), `com.docker.network.bridge.name` of a bridge network
+  and `parent` and `mode` of a macvlan or ipvlan network, and ignores the others.
+  The provider reports a warning when the network is created and keeps the configured values in the state.
+  Podman also generates a gateway, and with `ipv6 = true` a subnet, if none is configured. These are not shown as a diff.
+- **Container updates**: Podman before version 5 cannot update a running container. Changing `restart`, `max_retry_count`, `cpu_shares`, `cpu_set`,
+  `memory`, `memory_reservation` or `memory_swap` replaces the container there instead of updating it in place.
+  A change of the `device_read_bps`, `device_read_iops`, `device_write_bps` and `device_write_iops` limits replaces the container on every version of Podman.
+  Limits which were changed with `podman update` are only shown as a diff on Podman 5, older versions do not report them.
+- **Container settings**: Podman ignores the `domainname` of a container, and before version 5 also its `cgroupns_mode`. The provider reports
+  a warning when the container is created and keeps the configured values in the state.
+  A `healthcheck` reads back as configured, although Podman fills in its own defaults for the values which are not set.
+  `storage_opts` are only accepted if the storage of Podman is on XFS with project quotas, otherwise Podman refuses to create the container.
+- **Pruning**: the `docker_system_prune` action does not prune a build cache on Podman, which has none. The intermediate images of a build
+  are removed together with the other unused images.
+- **Compose**: `docker_compose` works on Podman. Before version 5 of Podman every update of the resource recreates the containers of all
+  its services, also the ones which did not change: these versions report the name of a network where Compose expects its ID, so Compose
+  takes every container for one which lost its network.
+- **Computed defaults**: attributes you do not configure read back the defaults of Podman, which differ from the ones of Docker,
+  for example `log_driver`, `runtime`, `ipc_mode`, `stop_signal` or `shm_size`.
+- **Import**: after `terraform import` of a `docker_container` the `image` is the image ID. Settings which Podman does not report, like
+  the ignored network settings above, are missing in the state of an imported `docker_network`.
+- **SELinux**: on hosts which enforce SELinux, like Fedora, a container may not read or write a directory of the host which is mounted
+  with a `volumes` block, until the directory is relabelled with `selinux_relabel`. A device of the host may be denied by the policy as well.
+- **API version**: Podman implements the version 1.41 of the Docker API, since Podman 6 the version 1.44. Arguments which need a newer version are not available,
+  for example `platform` of the `docker_image_save` and `docker_image_load` actions.
+
+Rootless Podman runs without root privileges, which adds some limits of its own:
+
+- **Ports**: host ports below 1024 cannot be published, unless `net.ipv4.ip_unprivileged_port_start` is lowered on the host.
+- **Resource limits**: only the cgroup controllers which are delegated to the user can be used, typically `cpu`, `memory` and `pids`.
+  `cpu_set` fails when the container starts, unless the `cpuset` controller is delegated as well, and so do the `device_read_bps`, `device_read_iops`,
+  `device_write_bps` and `device_write_iops` limits without the `io` controller. `device_cgroup_rules` are rejected.
+- **Ulimits**: rootless Podman 4.9 does not apply `ulimit`. The provider reports a warning in that case.
+- **Build limits**: with `use_legacy_builder` rootless Podman does not apply the `cpu_*` and `memory*` limits of a `build` block.
+- **Storage**: images, volumes and containers are separate for each user and for root. Resources created with the rootful socket are not visible through a rootless one and vice versa.
+
+### Podman on Windows
+
+On Windows the engine runs in the Podman machine, a Linux system which runs on WSL by default, and the provider reaches it through a named pipe
+as described [above](#connecting-to-podman). `podman machine start` prints the pipes the machine listens on. Keep the following in mind:
+
+- **Host paths**: the `host_path` of a `volumes` block and the `source` of a bind mount may be a directory of Windows like `C:\\Users\\me\\data`
+  or `C:/Users/me/data`. Podman mounts it from where it is available in the machine, e.g. `/mnt/c/Users/me/data`, and reports that path.
+  It is not shown as a diff. Other paths are paths of the machine, for example the `device` in the `driver_opts` of a `docker_volume`.
+- **Local files**: the context of a build, the `source` of an `upload` and the files of `docker_compose` are read from Windows by the provider.
+- **Uploads**: Windows cannot resolve the name of a user or a group of a container, so set the `owner` and the `group` of an `upload`
+  as numeric IDs. Only `root` is known.
+- **Rootless**: the machine runs rootless Podman unless it is switched with `podman machine set --rootful`,
+  so the limits of rootless Podman apply. In a machine on WSL a rootless container cannot use `pid_mode = "host"` either.
+- **Image builds**: on a rootful machine, loading a large image which was built with buildx into Podman can stall and block the
+  named pipe until the machine is restarted. This was seen with Podman 6.2 and happens with `docker buildx build --load` as well.
+  Build such an image with `use_legacy_builder` or on a rootless machine.
+
 ## Disabling Docker Daemon Checking
 
 The `docker_registry_image` `data_source` and `resource` do not require a connection to the Docker daemon. If you want to use those in an environment without a Docker daemon, you can disable the
@@ -157,7 +353,7 @@ provider "docker" {
 - `cert_path` (String) Path to directory with Docker TLS config
 - `context` (String) The name of the Docker context to use. Can also be set via `DOCKER_CONTEXT` environment variable. Overrides the `host` if set.
 - `disable_docker_daemon_check` (Boolean) If set to `true`, the provider will not check if the Docker daemon is running. This is useful for resources/data_sourcess that do not require a running Docker daemon, such as the data source `docker_registry_image`.
-- `host` (String) The Docker daemon address. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows.
+- `host` (String) The address of the Docker daemon or the Podman API service. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows. If the socket of Docker is not found, the socket of Podman is used.
 - `key_material` (String) PEM-encoded content of Docker client private key
 - `registry_auth` (Block Set) (see [below for nested schema](#nestedblock--registry_auth))
 - `ssh_opts` (List of String) Additional SSH option flags to be appended when using `ssh://` protocol

@@ -16,12 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/docker/cli/opts"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/versions"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
@@ -47,6 +49,11 @@ func resolveUploadID(value, field string) (int, error) {
 	}
 	if id, err := strconv.Atoi(value); err == nil {
 		return id, nil
+	}
+	// root has the ID 0 in a container, but not every host knows the name:
+	// Windows has neither the user nor the group and macOS has no group 'root'
+	if value == "root" {
+		return 0, nil
 	}
 
 	var idString string
@@ -204,84 +211,11 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	mounts := []mount.Mount{}
 
 	if value, ok := d.GetOk("mounts"); ok {
-		for _, rawMount := range value.(*schema.Set).List() {
-			rawMount := rawMount.(map[string]interface{})
-			mountType := mount.Type(rawMount["type"].(string))
-			mountInstance := mount.Mount{
-				Type:   mountType,
-				Target: rawMount["target"].(string),
-				Source: rawMount["source"].(string),
+		mounts = expandContainerMounts(value.(*schema.Set))
+		for _, mountInstance := range mounts {
+			if mountInstance.VolumeOptions != nil && mountInstance.VolumeOptions.Subpath != "" && versions.LessThan(client.ClientVersion(), "1.45") {
+				return diag.Errorf("Setting VolumeOptions.Subpath requires docker version 1.45 or higher")
 			}
-			if value, ok := rawMount["read_only"]; ok {
-				mountInstance.ReadOnly = value.(bool)
-			}
-
-			// QF1003: could use tagged switch on mountType
-			if mountType == mount.TypeBind { //nolint:staticcheck
-				if value, ok := rawMount["bind_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.BindOptions = &mount.BindOptions{}
-						for _, rawBindOptions := range value.([]interface{}) {
-							rawBindOptions := rawBindOptions.(map[string]interface{})
-							if value, ok := rawBindOptions["propagation"]; ok {
-								mountInstance.BindOptions.Propagation = mount.Propagation(value.(string))
-							}
-						}
-					}
-				}
-			} else if mountType == mount.TypeVolume {
-				if value, ok := rawMount["volume_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.VolumeOptions = &mount.VolumeOptions{}
-						for _, rawVolumeOptions := range value.([]interface{}) {
-							rawVolumeOptions := rawVolumeOptions.(map[string]interface{})
-							if value, ok := rawVolumeOptions["no_copy"]; ok {
-								mountInstance.VolumeOptions.NoCopy = value.(bool)
-							}
-							if value, ok := rawVolumeOptions["labels"]; ok {
-								mountInstance.VolumeOptions.Labels = labelSetToMap(value.(*schema.Set))
-							}
-							// because it is not possible to nest maps
-							if value, ok := rawVolumeOptions["driver_name"]; ok {
-								if mountInstance.VolumeOptions.DriverConfig == nil {
-									mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
-								}
-								mountInstance.VolumeOptions.DriverConfig.Name = value.(string)
-							}
-							if value, ok := rawVolumeOptions["driver_options"]; ok {
-								if mountInstance.VolumeOptions.DriverConfig == nil {
-									mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
-								}
-								mountInstance.VolumeOptions.DriverConfig.Options = mapTypeMapValsToString(value.(map[string]interface{}))
-							}
-							if client.ClientVersion() >= "1.45" {
-								if value, ok := rawVolumeOptions["subpath"]; ok {
-									mountInstance.VolumeOptions.Subpath = value.(string)
-								}
-							} else {
-								return diag.Errorf("Setting VolumeOptions.Subpath requires docker version 1.45 or higher")
-							}
-						}
-					}
-				}
-			} else if mountType == mount.TypeTmpfs {
-				if value, ok := rawMount["tmpfs_options"]; ok {
-					if len(value.([]interface{})) > 0 {
-						mountInstance.TmpfsOptions = &mount.TmpfsOptions{}
-						for _, rawTmpfsOptions := range value.([]interface{}) {
-							rawTmpfsOptions := rawTmpfsOptions.(map[string]interface{})
-							if value, ok := rawTmpfsOptions["size_bytes"]; ok {
-								mountInstance.TmpfsOptions.SizeBytes = (int64)(value.(int))
-							}
-							if value, ok := rawTmpfsOptions["mode"]; ok {
-								mountInstance.TmpfsOptions.Mode = os.FileMode(value.(int))
-							}
-						}
-					}
-				}
-			}
-
-			mounts = append(mounts, mountInstance)
 		}
 	}
 
@@ -502,7 +436,8 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	// But overwrite them with the future ones, if set
 	if v, ok := d.GetOk("networks_advanced"); ok {
 		if err := client.NetworkDisconnect(ctx, "bridge", retContainer.ID, false); err != nil {
-			if !containsIgnorableErrorMessage(err.Error(), "is not connected to the network bridge") {
+			// Podman words it "is not connected to network podman", its default network is not called "bridge"
+			if !containsIgnorableErrorMessage(err.Error(), "is not connected to the network bridge", "is not connected to network") {
 				return diag.Errorf("Unable to disconnect the default network: %s", err)
 			}
 		}
@@ -629,7 +564,7 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 			dstPath := "/"
 			uploadContent := bytes.NewReader(buf.Bytes())
 			options := container.CopyToContainerOptions{
-				CopyUIDGID: owner != "" || group != "",
+				CopyUIDGID: uploadCopyUIDGID(owner, group, isPodman(ctx, meta)),
 			}
 			if err := client.CopyToContainer(ctx, retContainer.ID, dstPath, uploadContent, options); err != nil {
 				return diag.Errorf("Unable to upload volume content: %s", err)
@@ -649,22 +584,22 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 					infos, err := client.ContainerInspect(ctx, retContainer.ID)
 					if err != nil {
 						result <- fmt.Errorf("error inspecting container state: %s", err)
+						return
 					}
 
-					if infos.ContainerJSONBase == nil || infos.ContainerJSONBase.State == nil || infos.ContainerJSONBase.State.Health == nil { //nolint:staticcheck
+					if !containerHasHealthcheck(infos) {
 						result <- fmt.Errorf("you have supplied a 'wait' argument, but the container does not have a healthcheck defined. Please remove the 'wait' argument or add a 'healthcheck' attribute")
-						break
+						return
 					}
 
 					if infos.ContainerJSONBase.State.Health.Status == types.Healthy { //nolint:staticcheck
 						log.Printf("[DEBUG] container state is healthy")
 						result <- nil
-						break
+						return
 					}
 					log.Printf("[DEBUG] waiting for container healthy state")
 					time.Sleep(time.Second)
 				}
-				result <- nil
 			}
 
 			ctx, cancel := context.WithTimeout(ctx, time.Duration(d.Get("wait_timeout").(int))*time.Second)
@@ -726,7 +661,26 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 		}
 	}
 
-	return resourceDockerContainerRead(ctx, d, meta)
+	var diags diag.Diagnostics
+	if isPodman(ctx, meta) {
+		// Podman accepts some settings without applying them
+		createdContainer, err := client.ContainerInspect(ctx, retContainer.ID)
+		if err != nil {
+			log.Printf("[WARN] failed to inspect the created container '%s': %s", retContainer.ID, err)
+		} else {
+			// the mode of the cgroup namespace is only reported by the native API of Podman
+			cgroupnsMode := ""
+			if d.Get("cgroupns_mode").(string) != "" {
+				cgroupnsMode, err = podmanContainerCgroupnsMode(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), retContainer.ID)
+				if err != nil {
+					log.Printf("[WARN] failed to read the cgroup namespace mode of the created container '%s': %s", retContainer.ID, err)
+				}
+			}
+			diags = append(diags, podmanContainerCreateWarnings(d, createdContainer, cgroupnsMode)...)
+		}
+	}
+
+	return append(diags, resourceDockerContainerRead(ctx, d, meta)...)
 }
 
 func copyContainerLogs(dst io.Writer, reader io.Reader, tty bool) error {
@@ -855,6 +809,12 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	jsonObj, _ := json.MarshalIndent(container, "", "\t")
 	log.Printf("[DEBUG] Docker container inspect from stateFunc: %s", jsonObj)
 
+	// Podman reports some settings differently from Docker although they are as configured
+	podman := isPodman(ctx, meta)
+	if podman {
+		container = podmanContainerForState(d, container, newPodmanContainerLookups(ctx, client))
+	}
+
 	// Read Network Settings
 	if container.NetworkSettings != nil {
 		d.Set("bridge", container.NetworkSettings.Bridge)
@@ -869,12 +829,45 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 				}
 			}
 		}
+		// A network the container was disconnected from outside of Terraform is removed from the
+		// state and a network it was connected to is added to it, so the plan shows the difference
+		// and the container is replaced. The check is limited to running containers: the engines
+		// do not report the endpoints of a stopped container reliably.
+		if currentNetworksAdvanced, ok := d.Get("networks_advanced").(*schema.Set); ok && container.State != nil && container.State.Running {
+			resolveNetwork := func(nameOrID string) (string, string, bool) {
+				inspectedNetwork, err := client.NetworkInspect(ctx, nameOrID, network.InspectOptions{})
+				if err != nil {
+					log.Printf("[DEBUG] failed to inspect the network '%s' of container '%s': %s", nameOrID, d.Id(), err)
+					return "", "", false
+				}
+				return inspectedNetwork.Name, inspectedNetwork.ID, true
+			}
+			networksAdvanced, disconnected := connectedNetworksAdvanced(currentNetworksAdvanced.List(), container.NetworkSettings.Networks, resolveNetwork)
+			if disconnected {
+				log.Printf("[WARN] Container %s is not connected to all of its configured networks anymore. Removing the missing networks from the state to trigger a replacement.", container.ID)
+			}
+			connected := newlyConnectedNetworks(networksAdvanced, containerNetworkDataNames(d.Get("network_data")), container.NetworkSettings.Networks, resolveNetwork)
+			for _, networkName := range connected {
+				log.Printf("[WARN] Container %s was connected to the network %s outside of Terraform. Adding the network to the state to trigger a replacement.", container.ID, networkName)
+				networksAdvanced = append(networksAdvanced, map[string]interface{}{"name": networkName})
+			}
+			if disconnected || len(connected) > 0 {
+				if err := d.Set("networks_advanced", networksAdvanced); err != nil {
+					log.Printf("[WARN] failed to set networks_advanced: %s", err)
+				}
+			}
+		}
 		// if the container exited, NetworkSettings.Ports is nil
 		// if we do not need to start the container (must_run is false), we simply do not set the ports with the empty value
 		// That way we can mitigate the bug from https://github.com/kreuzwerker/terraform-provider-docker/issues/77
 		if container.State.Running || d.Get("must_run").(bool) {
-			if _, ok := d.GetOk("ports"); ok {
-				if err := d.Set("ports", flattenContainerPorts(container.NetworkSettings.Ports)); err != nil {
+			if configuredPorts, ok := d.GetOk("ports"); ok {
+				ports := flattenContainerPorts(container.NetworkSettings.Ports)
+				// the ports which are only published by 'publish_all_ports' are not part of 'ports'
+				if container.HostConfig != nil && container.HostConfig.PublishAllPorts {
+					ports = configuredContainerPorts(configuredPorts.([]interface{}), ports)
+				}
+				if err := d.Set("ports", ports); err != nil {
 					log.Printf("[WARN] failed to set ports from API: %s", err)
 				}
 			}
@@ -909,15 +902,19 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	// "must_run" can't be imported
 	// container_logs
 
-	// get image value from plan. If it begins with sha256: then we need to use {{ .Image }} value
-	//  If not, we can use Config.Image
-	// See https://github.com/kreuzwerker/terraform-provider-docker/issues/426#issuecomment-2828954974 for more details
-	imageValue := d.Get("image").(string)
-	if strings.HasPrefix(imageValue, "sha256:") {
-		d.Set("image", container.Image)
-	} else {
-		d.Set("image", container.Config.Image)
+	// get image value from plan and keep it if it still describes the image of the container
+	var resolveImageID func(image string) string
+	if podman {
+		resolveImageID = func(image string) string {
+			inspectedImage, err := client.ImageInspect(ctx, image)
+			if err != nil {
+				log.Printf("[DEBUG] failed to inspect the image '%s' of container '%s': %s", image, d.Id(), err)
+				return ""
+			}
+			return inspectedImage.ID
+		}
 	}
+	d.Set("image", containerImageForState(d.Get("image").(string), container, resolveImageID))
 
 	d.Set("hostname", container.Config.Hostname)
 	d.Set("domainname", container.Config.Domainname)
@@ -944,15 +941,20 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("working_dir", container.Config.WorkingDir)
 	if len(container.HostConfig.CapAdd) > 0 || len(container.HostConfig.CapDrop) > 0 {
 		// TODO implement DiffSuppressFunc
+		capAdd, capDrop := []string(container.HostConfig.CapAdd), []string(container.HostConfig.CapDrop)
+		if configuredAdd, configuredDrop, ok := configuredContainerCapabilities(d); ok {
+			// keep the configured spelling of the capabilities
+			capAdd, capDrop = containerCapabilitiesForState(configuredAdd, configuredDrop, capAdd, capDrop)
+		}
 		d.Set("capabilities", []interface{}{
 			map[string]interface{}{
-				"add":  container.HostConfig.CapAdd,
-				"drop": container.HostConfig.CapDrop,
+				"add":  capAdd,
+				"drop": capDrop,
 			},
 		})
 	}
 	d.Set("runtime", container.HostConfig.Runtime)
-	d.Set("platform", container.Platform)
+	d.Set("platform", containerPlatformForState(d.Get("platform").(string), container.Platform))
 	d.Set("mounts", getDockerContainerMounts(container))
 	// volumes
 	d.Set("tmpfs", container.HostConfig.Tmpfs)
@@ -1052,7 +1054,7 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("group_add", container.HostConfig.GroupAdd)
 	d.Set("tty", container.Config.Tty)
 	d.Set("stdin_open", container.Config.OpenStdin)
-	d.Set("stop_signal", container.Config.StopSignal)
+	d.Set("stop_signal", stopSignalForState(d.Get("stop_signal").(string), container.Config.StopSignal))
 	d.Set("stop_timeout", container.Config.StopTimeout)
 
 	return nil
@@ -1091,11 +1093,7 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	// Handle other attribute updates
-	attrs := []string{
-		"restart", "max_retry_count", "cpu_shares", "memory", "memory_reservation", "cpu_set", "memory_swap",
-		"device_read_bps", "device_read_iops", "device_write_bps", "device_write_iops",
-	}
-	for _, attr := range attrs {
+	for _, attr := range containerUpdatableAttributes {
 		if d.HasChange(attr) {
 
 			// TODO update ulimits
@@ -1135,16 +1133,14 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 				Resources: resources,
 			}
 
-			if ms, ok := d.GetOk("memory_swap"); ok {
-				a := int64(ms.(int))
-				if a > 0 {
-					a = a * 1024 * 1024
-				}
-				// QF1008: could remove embedded field "Resources" from selector
-				updateConfig.Resources.MemorySwap = a //nolint:staticcheck
-			}
+			// QF1008: could remove embedded field "Resources" from selector
+			updateConfig.Resources.MemorySwap = containerUpdateMemorySwap(d.Get("memory").(int), d.Get("memory_swap").(int)) //nolint:staticcheck
 			_, err = client.ContainerUpdate(ctx, d.Id(), updateConfig)
 			if err != nil {
+				// A version of Podman without the update endpoint answers with a plain 'Not Found'
+				if errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "no such container") && isPodman(ctx, meta) {
+					return diag.Errorf("Unable to update a container: Podman %s does not support updating a container in place. Replace the container to apply the change, e.g. with 'terraform apply -replace': %v", meta.(*ProviderConfig).PodmanVersion(ctx), err)
+				}
 				return diag.Errorf("Unable to update a container: %v", err)
 			}
 			break
@@ -1168,8 +1164,8 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 		}
 
 		log.Printf("[INFO] Stopping Container '%s' with timeout %v", d.Id(), timeout)
-		if err := client.ContainerStop(ctx, d.Id(), *&container.StopOptions{Timeout: &timeout}); err != nil { //nolint
-			if !containsIgnorableErrorMessage(err.Error(), "No such container") {
+		if err := stopContainer(ctx, client, d.Id(), timeout); err != nil {
+			if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container") {
 				return diag.Errorf("Error stopping container %s: %s", d.Id(), err)
 			}
 		}
@@ -1182,7 +1178,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 	log.Printf("[INFO] Removing Container '%s'", d.Id())
 	if err := client.ContainerRemove(ctx, d.Id(), removeOpts); err != nil {
-		if !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
+		if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
 			return diag.Errorf("Error deleting container %s: %s", d.Id(), err)
 		}
 	}
@@ -1198,7 +1194,7 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 	case waitOk := <-waitOkC:
 		log.Printf("[INFO] Container exited with code [%v]: '%s'", waitOk.StatusCode, d.Id())
 	case err := <-errorC:
-		if !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
+		if !errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "No such container", "is already in progress") {
 			return diag.Errorf("Error waiting for container removal '%s': %s", d.Id(), err)
 		}
 		log.Printf("[INFO] Waiting for Container '%s' error: '%s'", d.Id(), err.Error())
@@ -1206,6 +1202,46 @@ func resourceDockerContainerDelete(ctx context.Context, d *schema.ResourceData, 
 
 	d.SetId("")
 	return nil
+}
+
+// containerUpdateMemorySwap returns the swap limit in bytes to update a container with, for the
+// memory and swap limits in megabytes. A container which is created with a memory limit and without
+// a swap limit gets twice the memory limit as its swap limit. The update asks for the same, so
+// that a swap limit which is not configured anymore, or which was changed outside of Terraform, is
+// reset and the memory limit can be raised above the previous swap limit.
+func containerUpdateMemorySwap(memory int, memorySwap int) int64 {
+	switch {
+	case memorySwap > 0:
+		return int64(memorySwap) * 1024 * 1024
+	case memorySwap < 0:
+		return int64(memorySwap)
+	case memory > 0:
+		return 2 * int64(memory) * 1024 * 1024
+	}
+
+	return 0
+}
+
+// stopContainer stops a container. Podman refuses to stop a paused container, which Docker
+// stops like a running one, so a paused container is resumed and then stopped.
+func stopContainer(ctx context.Context, client *client.Client, containerID string, timeout int) error {
+	stopOptions := container.StopOptions{Timeout: &timeout}
+	err := client.ContainerStop(ctx, containerID, stopOptions)
+	if err == nil || errdefs.IsNotFound(err) {
+		return err
+	}
+
+	inspected, inspectErr := client.ContainerInspect(ctx, containerID)
+	if inspectErr != nil || inspected.ContainerJSONBase == nil || inspected.State == nil || !inspected.State.Paused { //nolint:staticcheck
+		return err
+	}
+
+	log.Printf("[INFO] Container '%s' is paused, resuming it to stop it", containerID)
+	if unpauseErr := client.ContainerUnpause(ctx, containerID); unpauseErr != nil {
+		return fmt.Errorf("%w (the container is paused and could not be resumed: %s)", err, unpauseErr)
+	}
+
+	return client.ContainerStop(ctx, containerID, stopOptions)
 }
 
 func fetchDockerContainer(ctx context.Context, ID string, client *client.Client) (*container.Summary, error) {

@@ -33,6 +33,7 @@ func resourceDockerVolume() *schema.Resource {
 		ReadContext:   resourceDockerVolumeRead,
 		DeleteContext: resourceDockerVolumeDelete,
 		UpdateContext: resourceDockerVolumeUpdate,
+		CustomizeDiff: resourceDockerVolumeCustomizeDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -163,6 +164,18 @@ func resourceDockerVolume() *schema.Resource {
 	}
 }
 
+// podmanClusterVolumeSubject names the cluster (CSI) volumes in the error for Podman.
+const podmanClusterVolumeSubject = "the cluster block of docker_volume"
+
+// resourceDockerVolumeCustomizeDiff rejects cluster volumes on Podman at plan time, because they require Docker Swarm.
+func resourceDockerVolumeCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if len(d.Get("cluster").([]interface{})) == 0 {
+		return nil
+	}
+
+	return podmanUnsupportedError(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason)
+}
+
 func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
@@ -186,6 +199,9 @@ func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, met
 
 	// Handle cluster volume options
 	if v, ok := d.GetOk("cluster"); ok {
+		if diags := podmanUnsupportedDiag(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason); diags != nil {
+			return diags
+		}
 		if client.ClientVersion() < "1.42" {
 			return diag.Errorf("You have supplied a 'cluster' block for your docker_volume resource. This is supported starting with client version '1.42', but you have %s", client.ClientVersion())
 		}
@@ -308,7 +324,11 @@ func resourceDockerVolumeRead(ctx context.Context, d *schema.ResourceData, meta 
 	d.Set("name", volume.Name)
 	d.Set("labels", mapToLabelSet(volume.Labels))
 	d.Set("driver", volume.Driver)
-	d.Set("driver_opts", volume.Options)
+	driverOpts := volume.Options
+	if isPodman(ctx, meta) {
+		driverOpts = podmanVolumeDriverOpts(d.Get("driver_opts").(map[string]interface{}), driverOpts)
+	}
+	d.Set("driver_opts", driverOpts)
 	d.Set("mountpoint", volume.Mountpoint)
 
 	// check if volume.ClusterVolume is set
@@ -432,7 +452,8 @@ func resourceDockerVolumeRemoveRefreshFunc(
 		forceDelete := true
 
 		if err := client.VolumeRemove(context.Background(), volumeID, forceDelete); err != nil {
-			if containsIgnorableErrorMessage(err.Error(), "volume is in use") {
+			// Docker: 'volume is in use', Podman: 'volume is being used'
+			if containsIgnorableErrorMessage(err.Error(), "volume is in use", "volume is being used") {
 				log.Printf("[INFO] Volume with id `%v` is still in use", volumeID)
 				return volumeID, "in_use", nil
 			}
@@ -442,4 +463,79 @@ func resourceDockerVolumeRemoveRefreshFunc(
 		log.Printf("[INFO] Removing volume with id `%v` got removed", volumeID)
 		return volumeID, "removed", nil
 	}
+}
+
+// podmanVolumeDriverOpts returns the driver options of a volume on Podman as they were configured.
+// Podman derives further options from the mount options in 'o' and reports them in addition to the
+// configured ones, e.g. 'SIZE' for 'o = "size=10m"'. The mount option 'noquota' is even taken out of 'o'
+// and only reported as the option 'NOQUOTA'. As 'driver_opts' forces a new resource, both would replace
+// the volume with every plan.
+func podmanVolumeDriverOpts(configured map[string]interface{}, reported map[string]string) map[string]string {
+	if len(reported) == 0 {
+		return reported
+	}
+
+	driverOpts := make(map[string]string, len(reported))
+	for key, value := range reported {
+		driverOpts[key] = value
+	}
+
+	// an option which is configured with the name Podman derives is not a derived one
+	isConfigured := func(key string) bool {
+		_, ok := configured[key]
+		return ok
+	}
+
+	mountOptions := make([]string, 0)
+	if value, ok := driverOpts["o"]; ok && value != "" {
+		mountOptions = strings.Split(value, ",")
+	}
+
+	hasNoQuota := false
+	for _, mountOption := range mountOptions {
+		name, value, hasValue := strings.Cut(mountOption, "=")
+		derivedKey := strings.ToUpper(name)
+		switch strings.ToLower(name) {
+		case "size", "inodes", "uid", "gid":
+			if hasValue && driverOpts[derivedKey] == value && !isConfigured(derivedKey) {
+				delete(driverOpts, derivedKey)
+			}
+		case "noquota":
+			hasNoQuota = true
+		}
+	}
+
+	if driverOpts["NOQUOTA"] == "true" && !isConfigured("NOQUOTA") {
+		delete(driverOpts, "NOQUOTA")
+		if !hasNoQuota {
+			mountOptions = append(mountOptions, "noquota")
+			driverOpts["o"] = strings.Join(mountOptions, ",")
+		}
+	}
+
+	// Podman reports the remaining mount options in the configured order, only the position of 'noquota' is lost
+	if configuredMountOptions, ok := configured["o"].(string); ok && sameMountOptions(configuredMountOptions, driverOpts["o"]) {
+		driverOpts["o"] = configuredMountOptions
+	}
+
+	return driverOpts
+}
+
+// sameMountOptions returns true if both comma separated lists hold the same mount options, in any order.
+func sameMountOptions(a, b string) bool {
+	optionsA := strings.Split(a, ",")
+	optionsB := strings.Split(b, ",")
+	if len(optionsA) != len(optionsB) {
+		return false
+	}
+
+	sort.Strings(optionsA)
+	sort.Strings(optionsB)
+	for i := range optionsA {
+		if optionsA[i] != optionsB[i] {
+			return false
+		}
+	}
+
+	return true
 }

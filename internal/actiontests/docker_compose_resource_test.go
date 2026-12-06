@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,114 @@ func TestAccDockerCompose_basicUpdate(t *testing.T) {
 	})
 }
 
+// TestAccDockerCompose_projectNameReplacesProject changes the project name: the application of the
+// old name must be removed instead of being left behind without an owner.
+func TestAccDockerCompose_projectNameReplacesProject(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-name-%d", time.Now().UnixNano())
+	renamedProjectName := projectName + "-renamed"
+	fixturesDir := composeResourceFixturesDir(t)
+	var web containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy: resource.ComposeTestCheckFunc(
+			testCheckComposeProjectRemoved(projectName),
+			testCheckComposeProjectRemoved(renamedProjectName),
+		),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeUpdatedConfig"), projectName, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_compose.test", "project_name", projectName),
+					testCheckComposeContainerRunning(projectName, "web", &web),
+				),
+			},
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeUpdatedConfig"), renamedProjectName, fixturesDir),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("docker_compose.test", plancheck.ResourceActionReplace),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_compose.test", "id", renamedProjectName),
+					resource.TestCheckResourceAttr("docker_compose.test", "project_name", renamedProjectName),
+					testCheckComposeContainerRunning(renamedProjectName, "web", &web),
+					testCheckComposeProjectRemoved(projectName),
+				),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_removedServiceContainer removes the container of one service outside of
+// Terraform: the next plan must show an update and the apply must start the service again.
+func TestAccDockerCompose_removedServiceContainer(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-drift-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+	config := fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeConfig"), projectName, fixturesDir)
+	var web containertypes.InspectResponse
+	var worker containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+			{
+				PreConfig: func() {
+					client, err := newDockerClient()
+					if err != nil {
+						t.Fatalf("failed to create the Docker client: %v", err)
+					}
+					defer client.Close() // nolint:errcheck
+
+					if err := client.ContainerRemove(context.Background(), worker.ID, containertypes.RemoveOptions{Force: true}); err != nil {
+						t.Fatalf("failed to remove the container of the service worker: %v", err)
+					}
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("docker_compose.test", plancheck.ResourceActionUpdate),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectEmptyPlan(),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerCompose_profilesAndEnvFiles(t *testing.T) {
 	preCheckDocker(t)
 
@@ -78,6 +187,129 @@ func TestAccDockerCompose_profilesAndEnvFiles(t *testing.T) {
 					testCheckComposeContainerRunning(projectName, "optional", &optional),
 					testCheckComposeContainerHasEnv(projectName, "app", "COMPOSE_MESSAGE=from-env-file"),
 				),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_destroyRemovesDisabledProfile disables a profile after its service was
+// started. As with the Compose CLI the container of the service keeps running, but the destroy
+// must remove it together with the rest of the application.
+func TestAccDockerCompose_destroyRemovesDisabledProfile(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-disabled-profile-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+	var app containertypes.InspectResponse
+	var optional containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeProfilesConfig"), projectName, fixturesDir, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "app", &app),
+					testCheckComposeContainerRunning(projectName, "optional", &optional),
+				),
+			},
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeProfilesDisabledConfig"), projectName, fixturesDir, fixturesDir),
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "app", &app),
+					testCheckComposeContainerRunning(projectName, "optional", &optional),
+				),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_failedStartIsCleanedUp applies an application with a service which cannot
+// be started. The containers which exist by then must not be left behind: the application is
+// stored as tainted and removed by the destroy.
+func TestAccDockerCompose_failedStartIsCleanedUp(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-start-fails-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config:      fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeStartFailsConfig"), projectName, fixturesDir),
+				ExpectError: regexp.MustCompile(`Docker Compose start failed`),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_waitTimeoutExpires waits for a service which never becomes healthy: the
+// apply must fail when the timeout expires instead of reporting success.
+func TestAccDockerCompose_waitTimeoutExpires(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-wait-timeout-%d", time.Now().UnixNano())
+	fixturesDir := composeResourceFixturesDir(t)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeWaitTimeoutConfig"), projectName, fixturesDir),
+				// Compose reports the expired timeout itself if it is busy with the engine at that moment
+				ExpectError: regexp.MustCompile(`application\s+not\s+healthy\s+after\s+5s`),
+			},
+		},
+	})
+}
+
+// TestAccDockerCompose_destroyWithoutComposeFile deletes the Compose file before the destroy: the
+// application must still be removed, by its project name.
+func TestAccDockerCompose_destroyWithoutComposeFile(t *testing.T) {
+	preCheckDocker(t)
+
+	projectName := fmt.Sprintf("tfacc-docker-compose-no-file-%d", time.Now().UnixNano())
+	fixturesDir := copyComposeResourceFixtures(t)
+	config := fmt.Sprintf(loadComposeResourceTestConfiguration(t, "testAccDockerComposeConfig"), projectName, fixturesDir)
+	var web containertypes.InspectResponse
+	var worker containertypes.InspectResponse
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			preCheckDocker(t)
+		},
+		ProtoV6ProviderFactories: protoV6ProviderFactories(),
+		CheckDestroy:             testCheckComposeProjectRemoved(projectName),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testCheckComposeContainerRunning(projectName, "web", &web),
+					testCheckComposeContainerRunning(projectName, "worker", &worker),
+				),
+			},
+			{
+				PreConfig: func() {
+					if err := os.Remove(filepath.Join(fixturesDir, "testAccDockerComposeConfig.compose.yaml")); err != nil {
+						t.Fatalf("failed to remove the compose fixture: %v", err)
+					}
+				},
+				// the resource leaves the configuration together with its file
+				Config: `resource "terraform_data" "placeholder" {}`,
+				Check:  testCheckComposeProjectRemoved(projectName),
 			},
 		},
 	})
@@ -202,14 +434,15 @@ func composeResourceFixturesDir(t *testing.T) string {
 		t.Fatalf("failed to get current working directory: %v", err)
 	}
 
-	return filepath.Join(workingDir, "..", "..", "testdata", "resources", "docker_compose")
+	// the directory is written into the configurations, where a backslash starts an escape sequence
+	return filepath.ToSlash(filepath.Join(workingDir, "..", "..", "testdata", "resources", "docker_compose"))
 }
 
 func copyComposeResourceFixtures(t *testing.T) string {
 	t.Helper()
 
 	sourceDir := composeResourceFixturesDir(t)
-	destDir := t.TempDir()
+	destDir := filepath.ToSlash(t.TempDir())
 
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -46,15 +45,9 @@ func New(version string) func() *schema.Provider {
 					Type:     schema.TypeString,
 					Required: true,
 					DefaultFunc: func() (interface{}, error) {
-						if v := os.Getenv("DOCKER_HOST"); v != "" {
-							return v, nil
-						}
-						if runtime.GOOS == "windows" {
-							return "npipe:////./pipe/docker_engine", nil
-						}
-						return "unix:///var/run/docker.sock", nil
+						return defaultHost(), nil
 					},
-					Description: "The Docker daemon address. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows.",
+					Description: "The address of the Docker daemon or the Podman API service. Can also be set via `DOCKER_HOST` environment variable. Defaults to `unix:///var/run/docker.sock`, or `npipe:////./pipe/docker_engine` on Windows. If the socket of Docker is not found, the socket of Podman is used.",
 				},
 				"context": {
 					Type:        schema.TypeString,
@@ -132,17 +125,7 @@ func New(version string) func() *schema.Provider {
 								Type:     schema.TypeString,
 								Optional: true,
 								DefaultFunc: func() (interface{}, error) {
-									if v := os.Getenv("DOCKER_CONFIG"); v != "" {
-										// Docker CLI expects DOCKER_CONFIG to be a directory containing config.json
-										// Check if it's a directory and append config.json if needed
-										info, err := os.Stat(v)
-										if err == nil && info.IsDir() {
-											return filepath.Join(v, "config.json"), nil
-										}
-										// If it's a file or doesn't exist, use it as-is for backwards compatibility
-										return v, nil
-									}
-									return "~/.docker/config.json", nil
+									return defaultRegistryAuthConfigFile(), nil
 								},
 								Description: "Path to docker json file for registry auth. Defaults to `~/.docker/config.json`. If `DOCKER_CONFIG` env variable is set, the value of `DOCKER_CONFIG` is used as the path. `DOCKER_CONFIG` can be set to a directory (as per Docker CLI) or a file path directly. `config_file` has precedence over all other options.",
 							},
@@ -299,13 +282,35 @@ type AuthConfigs struct {
 	Configs map[string]registry.AuthConfig `json:"configs"`
 }
 
+// defaultRegistryAuthConfigFile returns the default of 'config_file' of a registry_auth block.
+func defaultRegistryAuthConfigFile() string {
+	if v := os.Getenv("DOCKER_CONFIG"); v != "" {
+		// Docker CLI expects DOCKER_CONFIG to be a directory containing config.json
+		// Check if it's a directory and append config.json if needed
+		info, err := os.Stat(v)
+		if err == nil && info.IsDir() {
+			return filepath.Join(v, "config.json")
+		}
+		// If it's a file or doesn't exist, use it as-is for backwards compatibility
+		return v
+	}
+	return "~/.docker/config.json"
+}
+
 // Take the given registry_auth schemas and return a map of registry auth configurations
 func providerSetToRegistryAuth(authList *schema.Set) (*AuthConfigs, error) {
+	return registryAuthListToAuthConfigs(authList.List())
+}
+
+// registryAuthListToAuthConfigs takes the registry_auth blocks, each one as a map of its
+// attributes, and returns a map of registry auth configurations. It is shared by the SDK
+// and the Plugin Framework provider.
+func registryAuthListToAuthConfigs(authList []interface{}) (*AuthConfigs, error) {
 	authConfigs := AuthConfigs{
 		Configs: make(map[string]registry.AuthConfig),
 	}
 
-	for _, auth := range authList.List() {
+	for _, auth := range authList {
 		authConfig := registry.AuthConfig{}
 		address := auth.(map[string]interface{})["address"].(string)
 		authConfig.ServerAddress = canonicalizeRegistryAddress(address)

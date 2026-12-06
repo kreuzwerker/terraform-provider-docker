@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -157,9 +156,144 @@ func TestAccDockerImageDataSource_withNonExistentImage(t *testing.T) {
 	})
 }
 
+func TestDetermineRepoDigest(t *testing.T) {
+	const (
+		manifestListDigest = "sha256:e8e5cca392e3cf056fcdb3093e7ac2bf83fcf28b3bcf5818fe8ae71cf360c231"
+		platformDigest     = "sha256:15f840677a5e245d9ea199eb9b026b1539208a5183621dced7b469f6aa678115"
+		registryDigest     = "sha256:a5a1e8e5148de5ebc9697b64e4edb2296b5aac1f05def82efdc00ccb7b457171"
+	)
+	// Podman sorts the digests, so the one of the manifest list is not always the first one
+	podmanDigests := []string{"docker.io/library/busybox@" + platformDigest, "docker.io/library/busybox@" + manifestListDigest}
+
+	testCases := []struct {
+		name            string
+		imageName       string
+		repoDigests     []string
+		preferredDigest string
+		expected        string
+	}{
+		{
+			name:      "Should return an empty digest for an image without digests",
+			imageName: "busybox:1.34.0",
+			expected:  "",
+		},
+		{
+			name:        "Should return the only digest docker reports",
+			imageName:   "busybox:1.34.0",
+			repoDigests: []string{"busybox@" + manifestListDigest},
+			expected:    "busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should keep the short form docker reports for a fully qualified name",
+			imageName:   "docker.io/library/busybox:1.34.0",
+			repoDigests: []string{"busybox@" + manifestListDigest},
+			expected:    "busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should return the only digest although it is from another repository",
+			imageName:   "tftest-local-tag:1.0",
+			repoDigests: []string{"busybox@" + manifestListDigest},
+			expected:    "busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should return the digest of the registry of the image name",
+			imageName:   "127.0.0.1:15000/busybox:1.34.0",
+			repoDigests: []string{"busybox@" + manifestListDigest, "127.0.0.1:15000/busybox@" + registryDigest},
+			expected:    "127.0.0.1:15000/busybox@" + registryDigest,
+		},
+		{
+			name:        "Should return the digest of the Docker Hub for a short name",
+			imageName:   "busybox:1.34.0",
+			repoDigests: []string{"127.0.0.1:15000/busybox@" + registryDigest, "busybox@" + manifestListDigest},
+			expected:    "busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should not confuse repositories with the same prefix",
+			imageName:   "busybox",
+			repoDigests: []string{"busybox-custom@" + registryDigest, "busybox@" + manifestListDigest},
+			expected:    "busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should fall back to the first digest if no repository matches",
+			imageName:   "tftest-local-tag:1.0",
+			repoDigests: []string{"127.0.0.1:15000/busybox@" + registryDigest, "busybox@" + manifestListDigest},
+			expected:    "127.0.0.1:15000/busybox@" + registryDigest,
+		},
+		{
+			name:        "Should fall back to the first digest for an image ID",
+			imageName:   "sha256:8336f9f1d0946781f428a155536995f0d8a31209d65997e2a379a23e7a441b78",
+			repoDigests: []string{"127.0.0.1:15000/busybox@" + registryDigest, "busybox@" + manifestListDigest},
+			expected:    "127.0.0.1:15000/busybox@" + registryDigest,
+		},
+		{
+			name:            "Should return the preferred digest podman reports in the spelling of a short name",
+			imageName:       "busybox:1.34.0",
+			repoDigests:     podmanDigests,
+			preferredDigest: manifestListDigest,
+			expected:        "busybox@" + manifestListDigest,
+		},
+		{
+			name:            "Should keep the spelling of a fully qualified name on podman",
+			imageName:       "docker.io/library/busybox:1.34.0",
+			repoDigests:     podmanDigests,
+			preferredDigest: manifestListDigest,
+			expected:        "docker.io/library/busybox@" + manifestListDigest,
+		},
+		{
+			name:        "Should return the first digest of the repository without a preference",
+			imageName:   "busybox:1.34.0",
+			repoDigests: podmanDigests,
+			expected:    "busybox@" + platformDigest,
+		},
+		{
+			name:            "Should ignore a preferred digest which is not reported for the repository",
+			imageName:       "busybox:1.34.0",
+			repoDigests:     podmanDigests,
+			preferredDigest: registryDigest,
+			expected:        "busybox@" + platformDigest,
+		},
+		{
+			name:            "Should return the digest the image name is pinned to",
+			imageName:       "busybox@" + platformDigest,
+			repoDigests:     podmanDigests,
+			preferredDigest: manifestListDigest,
+			expected:        "busybox@" + platformDigest,
+		},
+		{
+			name:            "Should return the digest the image name with tag is pinned to",
+			imageName:       "busybox:1.34.0@" + manifestListDigest,
+			repoDigests:     podmanDigests,
+			preferredDigest: platformDigest,
+			expected:        "busybox@" + manifestListDigest,
+		},
+		{
+			name:            "Should only consider the digests of the repository on podman",
+			imageName:       "127.0.0.1:15000/busybox:1.34.0",
+			repoDigests:     append([]string{"127.0.0.1:15000/busybox@" + registryDigest}, podmanDigests...),
+			preferredDigest: manifestListDigest,
+			expected:        "127.0.0.1:15000/busybox@" + registryDigest,
+		},
+		{
+			name:        "Should keep the localhost prefix podman uses for locally built images",
+			imageName:   "tftest-local:1.0",
+			repoDigests: []string{"localhost/tftest-local@" + registryDigest},
+			expected:    "localhost/tftest-local@" + registryDigest,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := determineRepoDigest(tc.imageName, &image.Summary{RepoDigests: tc.repoDigests}, tc.preferredDigest)
+			if actual != tc.expected {
+				t.Fatalf("expected '%s', got '%s'", tc.expected, actual)
+			}
+		})
+	}
+}
+
 // Helpers
 func pullImageForTest(t *testing.T, imageName string) {
-	cmd := exec.Command("docker", "pull", imageName)
+	cmd := testAccContainerCLI(t, "pull", imageName)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("Failed to pull image '%s': %s", imageName, err)
 	}

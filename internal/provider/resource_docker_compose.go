@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,10 +18,14 @@ import (
 	composetypes "github.com/compose-spec/compose-go/v2/types"
 	composeapi "github.com/docker/compose/v2/pkg/api"
 	compose "github.com/docker/compose/v2/pkg/compose"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var (
@@ -30,6 +35,14 @@ var (
 )
 
 var readComposeBuildInfo = debug.ReadBuildInfo
+
+const (
+	// composeAllProfiles is the profile which enables the services of every profile of a Compose project.
+	composeAllProfiles = "*"
+	// composeHealthStarting and composeHealthUnhealthy are the states of a health check which has not passed.
+	composeHealthStarting  = "starting"
+	composeHealthUnhealthy = "unhealthy"
+)
 
 type dockerComposeResource struct {
 	providerConfig *ProviderConfig
@@ -74,9 +87,16 @@ func (r *dockerComposeResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 			},
 			"project_name": schema.StringAttribute{
-				MarkdownDescription: "Optional Compose project name. If omitted, Compose derives the project name the same way as the CLI.",
+				MarkdownDescription: "Optional Compose project name. If omitted, Compose derives the project name the same way as the CLI. Changing the project name replaces the Compose application.",
 				Optional:            true,
 				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					// The project name identifies the containers and networks of the application. It is kept
+					// once it is known, and another name is another application: the one of the old name
+					// has to be removed instead of being left behind.
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"profiles": schema.ListAttribute{
 				MarkdownDescription: "Optional list of Compose profiles to enable.",
@@ -97,11 +117,11 @@ func (r *dockerComposeResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 			},
 			"wait_timeout": schema.StringAttribute{
-				MarkdownDescription: "Optional duration for `wait`, for example `30s` or `2m`.",
+				MarkdownDescription: "Optional duration for `wait`, for example `30s` or `2m`. The apply fails if a service is not healthy by then.",
 				Optional:            true,
 			},
 			"content_hash": schema.StringAttribute{
-				MarkdownDescription: "SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update.",
+				MarkdownDescription: "SHA-256 hex digest of the contents of listed `config_paths` then `env_files`, in attribute order. Computed at plan time so in-place edits to those files trigger an update. It is empty after a refresh which found a service without a container, so the next apply starts the service again.",
 				Computed:            true,
 			},
 		},
@@ -142,16 +162,6 @@ func (r *dockerComposeResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	if err := service.Create(ctx, project, upOptions.Create); err != nil {
-		resp.Diagnostics.AddError("Docker Compose create failed", err.Error())
-		return
-	}
-
-	if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
-		resp.Diagnostics.AddError("Docker Compose start failed", err.Error())
-		return
-	}
-
 	contentHash, hashDiags := computeComposeContentHash(ctx, plan)
 	resp.Diagnostics.Append(hashDiags...)
 	if resp.Diagnostics.HasError() {
@@ -161,6 +171,15 @@ func (r *dockerComposeResource) Create(ctx context.Context, req resource.CreateR
 	plan.ProjectName = types.StringValue(project.Name)
 	plan.ID = types.StringValue(project.Name)
 	plan.ContentHash = types.StringValue(contentHash)
+
+	// An application which fails to be created or started may have containers and networks by
+	// then. It is stored in the state together with the error, so Terraform marks it as tainted
+	// and removes it with the next apply or destroy instead of leaving it behind.
+	if err := service.Create(ctx, project, upOptions.Create); err != nil {
+		resp.Diagnostics.AddError("Docker Compose create failed", err.Error())
+	} else if err := startComposeProject(ctx, service, project.Name, upOptions.Start); err != nil {
+		resp.Diagnostics.AddError("Docker Compose start failed", err.Error())
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -210,6 +229,19 @@ func (r *dockerComposeResource) Read(ctx context.Context, req resource.ReadReque
 		state.ContentHash = types.StringValue(contentHash)
 	}
 
+	// A service whose containers were removed outside of Terraform has to come back. The content
+	// hash is the attribute which is compared at plan time, so it is cleared: the next plan
+	// shows an update, which starts the missing service again.
+	if project, loadDiags := loadComposeProject(ctx, state); !loadDiags.HasError() {
+		if missingServices := composeMissingServices(project, containers); len(missingServices) > 0 {
+			tflog.Warn(ctx, "Services of the Compose project have no container", map[string]interface{}{
+				"project":  projectName,
+				"services": strings.Join(missingServices, ", "),
+			})
+			state.ContentHash = types.StringValue("")
+		}
+	}
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -235,7 +267,7 @@ func (r *dockerComposeResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	if err := service.Start(ctx, project.Name, upOptions.Start); err != nil {
+	if err := startComposeProject(ctx, service, project.Name, upOptions.Start); err != nil {
 		resp.Diagnostics.AddError("Docker Compose update start failed", err.Error())
 		return
 	}
@@ -271,11 +303,15 @@ func (r *dockerComposeResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	var project *composetypes.Project
-	loadedProject, diags := loadComposeProject(ctx, state)
-	resp.Diagnostics.Append(diags...)
-	if !diags.HasError() {
+	loadedProject, diags := loadComposeProjectForRemoval(ctx, state)
+	if diags.HasError() {
+		// The Compose files may be gone or broken by now. That must not keep the application
+		// alive: Compose then removes the containers and networks which carry the project name.
+		diags = composeErrorsAsWarnings(diags, "The Compose application is removed by its project name instead.")
+	} else {
 		project = loadedProject
 	}
+	resp.Diagnostics.Append(diags...)
 
 	if err := service.Down(ctx, projectName, composeapi.DownOptions{
 		Project:       project,
@@ -366,6 +402,44 @@ func buildComposeUpOptions(model dockerComposeResourceModel, project *composetyp
 	}, true
 }
 
+// startComposeProject starts the services of the project and waits for them if that is asked for.
+// Compose stops waiting without an error when the wait timeout expires, so the services are
+// looked at once more: the apply must not succeed while a service is not healthy.
+func startComposeProject(ctx context.Context, service composeapi.Service, projectName string, options composeapi.StartOptions) error {
+	if err := service.Start(ctx, projectName, options); err != nil {
+		return err
+	}
+
+	if !options.Wait || options.WaitTimeout <= 0 {
+		return nil
+	}
+
+	containers, err := service.Ps(ctx, projectName, composeapi.PsOptions{All: true})
+	if err != nil {
+		return err
+	}
+
+	if notHealthy := composeServicesNotHealthy(containers); len(notHealthy) > 0 {
+		return fmt.Errorf("application not healthy after %s: %s", options.WaitTimeout, strings.Join(notHealthy, ", "))
+	}
+
+	return nil
+}
+
+// composeServicesNotHealthy returns the services with a container whose health check has not
+// passed, together with the state of the health check, in alphabetical order.
+func composeServicesNotHealthy(containers []composeapi.ContainerSummary) []string {
+	notHealthy := []string{}
+	for _, container := range containers {
+		if container.Health == composeHealthStarting || container.Health == composeHealthUnhealthy {
+			notHealthy = append(notHealthy, fmt.Sprintf("service %s is %s", container.Service, container.Health))
+		}
+	}
+	sort.Strings(notHealthy)
+
+	return notHealthy
+}
+
 func loadComposeProject(ctx context.Context, model dockerComposeResourceModel) (*composetypes.Project, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -433,6 +507,51 @@ func loadComposeProject(ctx context.Context, model dockerComposeResourceModel) (
 	}
 
 	return project, diags
+}
+
+// composeMissingServices returns the services of the project which should have a container but
+// have none, in alphabetical order. A container which exists but does not run is not missing: a
+// service is allowed to end.
+func composeMissingServices(project *composetypes.Project, containers []composeapi.ContainerSummary) []string {
+	servicesWithContainer := make(map[string]bool, len(containers))
+	for _, container := range containers {
+		servicesWithContainer[container.Service] = true
+	}
+
+	missingServices := []string{}
+	for serviceName, service := range project.Services {
+		if service.GetScale() > 0 && !servicesWithContainer[serviceName] {
+			missingServices = append(missingServices, serviceName)
+		}
+	}
+	sort.Strings(missingServices)
+
+	return missingServices
+}
+
+// loadComposeProjectForRemoval loads the Compose project with every profile enabled. The
+// containers of a profile which an earlier apply had enabled belong to the application as well
+// and must not be left behind when the application is removed.
+func loadComposeProjectForRemoval(ctx context.Context, model dockerComposeResourceModel) (*composetypes.Project, diag.Diagnostics) {
+	model.Profiles = types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composeAllProfiles)})
+
+	return loadComposeProject(ctx, model)
+}
+
+// composeErrorsAsWarnings turns the errors of the diagnostics into warnings and appends the hint
+// to their details.
+func composeErrorsAsWarnings(diags diag.Diagnostics, hint string) diag.Diagnostics {
+	var warnings diag.Diagnostics
+	for _, diagnostic := range diags {
+		if diagnostic.Severity() != diag.SeverityError {
+			warnings.Append(diagnostic)
+			continue
+		}
+
+		warnings.AddWarning(diagnostic.Summary(), strings.TrimSpace(diagnostic.Detail()+"\n\n"+hint))
+	}
+
+	return warnings
 }
 
 func composeVersionLabel() string {

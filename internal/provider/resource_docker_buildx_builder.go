@@ -25,7 +25,7 @@ import (
 
 // resourceDockerBuildxBuilder defines the buildx_builder resource schema
 func resourceDockerBuildxBuilder() *schema.Resource {
-	return &schema.Resource{
+	builder := &schema.Resource{
 		CreateContext: resourceDockerBuildxBuilderCreate,
 		ReadContext:   resourceDockerBuildxBuilderRead,
 		DeleteContext: resourceDockerBuildxBuilderDelete,
@@ -33,10 +33,11 @@ func resourceDockerBuildxBuilder() *schema.Resource {
 		Schema: map[string]*schema.Schema{
 			"name": {
 				Type:        schema.TypeString,
-				Default:     "",
 				Description: "The name of the Buildx builder. IF not specified, a random name will be generated.",
 				ForceNew:    true,
 				Optional:    true,
+				// the generated name is stored in the state and must not show up as a change
+				Computed: true,
 			},
 			"driver": {
 				Type:          schema.TypeString,
@@ -392,6 +393,26 @@ func resourceDockerBuildxBuilder() *schema.Resource {
 		},
 	}
 
+	// A builder cannot be updated. ForceNew of a block does not cover a change of one of
+	// its attributes, which would be planned as an update the resource does not support.
+	for _, driverBlock := range []string{"kubernetes", "docker_container", "remote"} {
+		forceNewNestedAttributes(builder.Schema[driverBlock])
+	}
+
+	return builder
+}
+
+// forceNewNestedAttributes marks all attributes of a block, and of the blocks nested in it, as ForceNew.
+func forceNewNestedAttributes(block *schema.Schema) {
+	nested, ok := block.Elem.(*schema.Resource)
+	if !ok {
+		return
+	}
+
+	for _, attribute := range nested.Schema {
+		attribute.ForceNew = true
+		forceNewNestedAttributes(attribute)
+	}
 }
 
 // resourceDockerBuildxBuilderCreate handles the creation of a Buildx builder
@@ -485,14 +506,17 @@ func resourceDockerBuildxBuilderCreate(ctx context.Context, d *schema.ResourceDa
 	// Release it so we aren't holding the file lock during the boot.
 	release()
 
+	// The builder exists from here on. It gets its ID before it is booted, so a builder which
+	// fails to boot is stored as tainted and replaced by the next apply. Without the ID it would
+	// stay behind and every further apply would fail, because its name is taken.
+	d.SetId(b.Name)
+	d.Set("name", b.Name)
+
 	if d.Get("bootstrap").(bool) {
 		if _, err = b.Boot(ctx); err != nil {
 			return diag.FromErr(fmt.Errorf("failed to bootstrap Buildx builder: %w", err))
 		}
 	}
-
-	d.SetId(b.Name)
-	d.Set("name", b.Name)
 
 	return resourceDockerBuildxBuilderRead(ctx, d, meta)
 }
@@ -512,9 +536,12 @@ func processDriverOptions(driverOptionsMap map[string]interface{}) []string {
 		} else if boolValue, ok := value.(bool); ok && boolValue {
 			resultStringList = append(resultStringList, fmt.Sprintf("%s=true", key))
 		}
-		// handle TypeMap values
+		// handle TypeMap values: buildx expects the entries of a map as '<option>.<key>=<value>',
+		// e.g. 'env.HTTP_PROXY=http://proxy:3128'. The keys of the map are kept as they are.
 		if strMap, ok := value.(map[string]interface{}); ok {
-			resultStringList = append(resultStringList, processDriverOptions(strMap)...)
+			for mapKey, mapValue := range strMap {
+				resultStringList = append(resultStringList, fmt.Sprintf("%s.%s=%v", key, mapKey, mapValue))
+			}
 		}
 	}
 	return resultStringList
@@ -546,7 +573,7 @@ func resourceDockerBuildxBuilderRead(ctx context.Context, d *schema.ResourceData
 	)
 	if err != nil {
 		log.Printf("[DEBUG] Failed to read Buildx builder %s: %v", name, err)
-		if strings.Contains(err.Error(), fmt.Sprintf("no builder \"%s\" found", name)) {
+		if isBuilderNotFoundError(err, name) {
 			log.Printf("[DEBUG] Buildx builder %s not found, removing from state", name)
 			d.SetId("")
 			return nil
@@ -627,9 +654,20 @@ func resourceDockerBuildxBuilderDelete(ctx context.Context, d *schema.ResourceDa
 	}(name)
 
 	if err := eg.Wait(); err != nil {
-		return diag.Errorf("failed to remove one or more builders")
+		// The builder may be gone already, e.g. because another resource appended a node to
+		// it ('append = true') and was destroyed first, which removes the whole builder.
+		if isBuilderNotFoundError(err, name) {
+			log.Printf("[DEBUG] Buildx builder %s not found, nothing to remove", name)
+			return nil
+		}
+		return diag.Errorf("failed to remove one or more builders: %s", err)
 	}
 	return nil
+}
+
+// isBuilderNotFoundError returns true if the error of buildx says that the builder does not exist.
+func isBuilderNotFoundError(err error, name string) bool {
+	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("no builder \"%s\" found", name))
 }
 
 func rm(ctx context.Context, nodes []builder.Node, in rmOptions) (err error) {
