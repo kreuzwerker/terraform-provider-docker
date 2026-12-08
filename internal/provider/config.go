@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,11 +36,6 @@ type Config struct {
 }
 
 func (c *Config) Hash() uint64 {
-	var SSHOpts []string
-
-	copy(SSHOpts, c.SSHOpts)
-	sort.Strings(SSHOpts)
-
 	hash := fnv.New64()
 	_, err := hash.Write([]byte(strings.Join([]string{
 		c.Host,
@@ -48,7 +43,8 @@ func (c *Config) Hash() uint64 {
 		c.Cert,
 		c.Key,
 		c.CertPath,
-		strings.Join(SSHOpts, "|")},
+		strconv.FormatBool(c.DisableDockerDaemonCheck),
+		strings.Join(c.SSHOpts, "|")},
 		"|",
 	)))
 
@@ -115,9 +111,11 @@ func defaultPooledTransport() *http.Transport {
 // NewClient returns a new Docker client.
 func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData) (*client.Client, error) {
 	var dockerClient *client.Client
-	var err error
 
-	config := *c.DefaultConfig
+	config, err := c.resolveConfig(d)
+	if err != nil {
+		return nil, err
+	}
 	configHash := config.Hash()
 	cached, found := c.clientCache.Load(configHash)
 
@@ -217,9 +215,12 @@ type Data struct {
 // ProviderConfig for the custom registry provider
 type ProviderConfig struct {
 	DefaultConfig *Config
-	Hosts         map[string]*schema.ResourceData
-	AuthConfigs   *AuthConfigs
-	clientCache   sync.Map
+	// DefaultContext is the Docker context the provider was configured with,
+	// if any. DefaultConfig.Host holds the host it resolved to.
+	DefaultContext string
+	Hosts          map[string]*schema.ResourceData
+	AuthConfigs    *AuthConfigs
+	clientCache    sync.Map
 }
 
 // The registry address can be referenced in various places (registry auth, docker config file, image name)

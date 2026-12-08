@@ -394,6 +394,36 @@ func resourceDockerBuildxBuilder() *schema.Resource {
 
 }
 
+// newDockerCli returns a Docker CLI for the daemon of a resource. The CLI gets
+// the resolved client, which carries the transport (SSH options, TLS), and
+// the configured host. The client's own DaemonHost cannot be used for that:
+// for ssh:// it is the placeholder URL of the connection helper.
+func newDockerCli(ctx context.Context, d *schema.ResourceData, meta interface{}) (*command.DockerCli, error) {
+	providerConfig := meta.(*ProviderConfig)
+
+	config, err := providerConfig.resolveConfig(d)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve Docker daemon: %w", err)
+	}
+
+	client, err := providerConfig.MakeClient(ctx, d)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Docker client: %w", err)
+	}
+
+	dockerCli, err := command.NewDockerCli(command.WithAPIClient(client))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Docker CLI: %w", err)
+	}
+
+	log.Printf("[DEBUG] Initializing Docker CLI for host %s", config.Host)
+	if err := dockerCli.Initialize(&flags.ClientOptions{Hosts: []string{config.Host}}); err != nil {
+		return nil, fmt.Errorf("failed to initialize Docker CLI: %w", err)
+	}
+
+	return dockerCli, nil
+}
+
 // resourceDockerBuildxBuilderCreate handles the creation of a Buildx builder
 func resourceDockerBuildxBuilderCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 
@@ -429,21 +459,9 @@ func resourceDockerBuildxBuilderCreate(ctx context.Context, d *schema.ResourceDa
 		driverOptions = processDriverOptions(remote)
 	}
 
-	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
+	t, err := newDockerCli(ctx, d, meta)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
-	}
-
-	t, error := command.NewDockerCli()
-	if error != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker CLI: %w", error))
-	}
-
-	log.Printf("[DEBUG] Docker CLI initialized %#v, %#v", client, client.DaemonHost())
-	err = t.Initialize(&flags.ClientOptions{Hosts: []string{client.DaemonHost()}})
-
-	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to initialize Docker CLI: %w", err))
+		return diag.FromErr(err)
 	}
 
 	txn, release, err := storeutil.GetStore(t)
@@ -523,18 +541,9 @@ func processDriverOptions(driverOptionsMap map[string]interface{}) []string {
 // resourceDockerBuildxBuilderRead handles reading the state of a Buildx builder
 // corresponding file in buildx repo: https://github.com/docker/buildx/blob/master/commands/inspect.go
 func resourceDockerBuildxBuilderRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
+	dockerCli, err := newDockerCli(ctx, d, meta)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
-	}
-
-	dockerCli, error := command.NewDockerCli()
-	if error != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker CLI: %w", error))
-	}
-	err = dockerCli.Initialize(&flags.ClientOptions{Hosts: []string{client.DaemonHost()}})
-	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to initialize Docker CLI: %w", err))
+		return diag.FromErr(err)
 	}
 	name := d.Id()
 
@@ -563,18 +572,9 @@ func resourceDockerBuildxBuilderDelete(ctx context.Context, d *schema.ResourceDa
 	name := d.Id()
 	log.Printf("[DEBUG] Deleting Buildx builder: %s", name)
 
-	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
+	dockerCli, err := newDockerCli(ctx, d, meta)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
-	}
-
-	dockerCli, err := command.NewDockerCli()
-	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to create Docker CLI: %w", err))
-	}
-	err = dockerCli.Initialize(&flags.ClientOptions{Hosts: []string{client.DaemonHost()}})
-	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to initialize Docker CLI: %w", err))
+		return diag.FromErr(err)
 	}
 
 	txn, release, err := storeutil.GetStore(dockerCli)

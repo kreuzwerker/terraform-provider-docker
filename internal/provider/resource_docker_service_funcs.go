@@ -41,7 +41,10 @@ func resourceDockerServiceCreate(ctx context.Context, d *schema.ResourceData, me
 	}
 
 	serviceOptions := swarm.ServiceCreateOptions{}
-	marshalledAuth := retrieveAndMarshalAuth(d, meta, "create")
+	marshalledAuth, err := retrieveAndMarshalAuth(d, meta, "create")
+	if err != nil {
+		return diag.Errorf("error creating auth config: %s", err)
+	}
 	serviceOptions.EncodedRegistryAuth = base64.URLEncoding.EncodeToString(marshalledAuth)
 	serviceOptions.QueryRegistry = true
 	log.Printf("[DEBUG] Passing registry auth '%s'", serviceOptions.EncodedRegistryAuth)
@@ -185,7 +188,7 @@ func resourceDockerServiceUpdate(ctx context.Context, d *schema.ResourceData, me
 	}
 
 	updateOptions := swarm.ServiceUpdateOptions{}
-	marshalledAuth := retrieveAndMarshalAuth(d, meta, "update")
+	marshalledAuth, err := retrieveAndMarshalAuth(d, meta, "update")
 	if err != nil {
 		return diag.Errorf("error creating auth config: %s", err)
 	}
@@ -679,7 +682,7 @@ func fromRegistryAuth(image string, authConfigs map[string]registry.AuthConfig) 
 }
 
 // retrieveAndMarshalAuth retrieves and marshals the service registry auth
-func retrieveAndMarshalAuth(d *schema.ResourceData, meta interface{}, stageType string) []byte {
+func retrieveAndMarshalAuth(d *schema.ResourceData, meta interface{}, stageType string) ([]byte, error) {
 	var auth registry.AuthConfig
 	// when a service is updated/set for the first time the auth is set but empty
 	// this is why we need this additional check
@@ -687,13 +690,16 @@ func retrieveAndMarshalAuth(d *schema.ResourceData, meta interface{}, stageType 
 		log.Printf("[DEBUG] Getting configs from service auth '%v'", rawAuth)
 		auth = authToServiceAuth(rawAuth.([]interface{}))
 	} else {
-		authConfigs := meta.(*ProviderConfig).AuthConfigs.Configs
-		log.Printf("[DEBUG] Getting configs from provider auth '%v'", authConfigs)
-		auth = fromRegistryAuth(d.Get("task_spec.0.container_spec.0.image").(string), authConfigs)
+		authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("[DEBUG] Getting configs from registry auth '%v'", authConfigs.Configs)
+		auth = fromRegistryAuth(d.Get("task_spec.0.container_spec.0.image").(string), authConfigs.Configs)
 	}
 
-	marshalledAuth, _ := json.Marshal(auth) // https://docs.docker.com/engine/api/v1.37/#section/Versioning
-	return marshalledAuth
+	// https://docs.docker.com/engine/api/v1.37/#section/Versioning
+	return json.Marshal(auth)
 }
 
 //////// States
