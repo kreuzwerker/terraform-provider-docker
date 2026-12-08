@@ -186,10 +186,11 @@ func configure(version string, p *schema.Provider) func(context.Context, *schema
 		}
 
 		providerConfig := ProviderConfig{
-			DefaultConfig: &defaultConfig,
-			Hosts:         make(map[string]*schema.ResourceData),
-			clientCache:   sync.Map{},
-			AuthConfigs:   authConfigs,
+			DefaultConfig:  &defaultConfig,
+			DefaultContext: d.Get("context").(string),
+			Hosts:          make(map[string]*schema.ResourceData),
+			clientCache:    sync.Map{},
+			AuthConfigs:    authConfigs,
 		}
 
 		return &providerConfig, nil
@@ -312,6 +313,7 @@ func providerSetToRegistryAuth(authList *schema.Set) (*AuthConfigs, error) {
 				return nil, fmt.Errorf("could not open config file from filePath: %s. Error: %v", filePath, err)
 			}
 			c, err := loadConfigFile(r)
+			r.Close() // nolint:errcheck
 			if err != nil {
 				return nil, fmt.Errorf("could not read and load config file: %v", err)
 			}

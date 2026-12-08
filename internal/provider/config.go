@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ func (c *Config) Hash() uint64 {
 		c.Cert,
 		c.Key,
 		c.CertPath,
+		strconv.FormatBool(c.DisableDockerDaemonCheck),
 		strings.Join(c.SSHOpts, "|")},
 		"|",
 	)))
@@ -110,7 +112,7 @@ func defaultPooledTransport() *http.Transport {
 func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData) (*client.Client, error) {
 	var dockerClient *client.Client
 
-	config, _, err := c.resolve(d)
+	config, err := c.resolveConfig(d)
 	if err != nil {
 		return nil, err
 	}
@@ -213,9 +215,12 @@ type Data struct {
 // ProviderConfig for the custom registry provider
 type ProviderConfig struct {
 	DefaultConfig *Config
-	Hosts         map[string]*schema.ResourceData
-	AuthConfigs   *AuthConfigs
-	clientCache   sync.Map
+	// DefaultContext is the Docker context the provider was configured with,
+	// if any. DefaultConfig.Host holds the host it resolved to.
+	DefaultContext string
+	Hosts          map[string]*schema.ResourceData
+	AuthConfigs    *AuthConfigs
+	clientCache    sync.Map
 }
 
 // The registry address can be referenced in various places (registry auth, docker config file, image name)

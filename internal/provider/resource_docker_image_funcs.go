@@ -46,9 +46,9 @@ func resourceDockerImageCreate(ctx context.Context, d *schema.ResourceData, meta
 			}
 		}
 	}
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to resolve Docker daemon: %w", err))
+		return diag.FromErr(fmt.Errorf("failed to load registry auth: %w", err))
 	}
 	apiImage, err := findImage(ctx, imageName, client, authConfigs, d.Get("platform").(string))
 	if err != nil {
@@ -142,9 +142,9 @@ func resourceDockerImageUpdate(ctx context.Context, d *schema.ResourceData, meta
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
 	}
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to resolve Docker daemon: %w", err))
+		return diag.FromErr(fmt.Errorf("failed to load registry auth: %w", err))
 	}
 	imageName := d.Get("name").(string)
 	_, err = findImage(ctx, imageName, client, authConfigs, d.Get("platform").(string))

@@ -79,7 +79,7 @@ func daemonSchema() *schema.Schema {
 func withDaemon(r *schema.Resource) *schema.Resource {
 	r.Schema[daemonKey] = daemonSchema()
 	r.CustomizeDiff = daemonCustomizeDiff
-	if r.UpdateContext == nil && r.Update == nil && r.UpdateWithoutTimeout == nil {
+	if r.UpdateContext == nil && r.UpdateWithoutTimeout == nil {
 		r.UpdateContext = schema.UpdateContextFunc(r.ReadContext)
 	}
 	return r
@@ -91,37 +91,41 @@ func withDaemonDataSource(r *schema.Resource) *schema.Resource {
 	return r
 }
 
-// resolve returns the connection and registry credentials for a resource:
-// its daemon block when set, the provider configuration otherwise.
-func (c *ProviderConfig) resolve(d *schema.ResourceData) (Config, *AuthConfigs, error) {
+// daemonBlock returns the daemon block of a resource, or nil when the
+// resource uses the provider configuration.
+func daemonBlock(d *schema.ResourceData) map[string]interface{} {
 	if d == nil {
-		return *c.DefaultConfig, c.AuthConfigs, nil
+		return nil
 	}
 
 	raw, ok := d.GetOk(daemonKey)
 	if !ok {
-		return *c.DefaultConfig, c.AuthConfigs, nil
+		return nil
 	}
 
 	blocks := raw.([]interface{})
 	if len(blocks) == 0 || blocks[0] == nil {
-		return *c.DefaultConfig, c.AuthConfigs, nil
+		return nil
 	}
 
-	return expandDaemon(blocks[0].(map[string]interface{}))
+	return blocks[0].(map[string]interface{})
 }
 
-func expandDaemon(m map[string]interface{}) (Config, *AuthConfigs, error) {
-	host := m["host"].(string)
+// resolveConfig returns the connection for a resource: its daemon block when
+// set, the provider configuration otherwise. Registry credentials are not
+// loaded here, so a refresh or destroy does not depend on them.
+func (c *ProviderConfig) resolveConfig(d *schema.ResourceData) (Config, error) {
+	m := daemonBlock(d)
+	if m == nil {
+		return *c.DefaultConfig, nil
+	}
 
+	host := m["host"].(string)
 	if contextName := m["context"].(string); contextName != "" {
-		usr, err := user.Current()
+		var err error
+		host, err = contextHost(contextName)
 		if err != nil {
-			return Config{}, nil, fmt.Errorf("could not determine current user to look for docker contexts: %w", err)
-		}
-		host, err = getContextHost(contextName, usr.HomeDir)
-		if err != nil {
-			return Config{}, nil, fmt.Errorf("error loading Docker context '%s': %w", contextName, err)
+			return Config{}, err
 		}
 	}
 
@@ -129,15 +133,6 @@ func expandDaemon(m map[string]interface{}) (Config, *AuthConfigs, error) {
 	sshOpts := make([]string, len(rawSSHOpts))
 	for i, v := range rawSSHOpts {
 		sshOpts[i] = v.(string)
-	}
-
-	authConfigs := &AuthConfigs{}
-	if set, ok := m["registry_auth"].(*schema.Set); ok && set.Len() > 0 {
-		var err error
-		authConfigs, err = providerSetToRegistryAuth(set)
-		if err != nil {
-			return Config{}, nil, fmt.Errorf("error loading daemon registry auth config: %w", err)
-		}
 	}
 
 	return Config{
@@ -148,7 +143,40 @@ func expandDaemon(m map[string]interface{}) (Config, *AuthConfigs, error) {
 		Key:                      m["key_material"].(string),
 		CertPath:                 m["cert_path"].(string),
 		DisableDockerDaemonCheck: m["disable_docker_daemon_check"].(bool),
-	}, authConfigs, nil
+	}, nil
+}
+
+// resolveRegistryAuth returns the registry credentials for a resource: those
+// of its daemon block when set, the provider's otherwise. A daemon block
+// never falls back to the provider credentials.
+func (c *ProviderConfig) resolveRegistryAuth(d *schema.ResourceData) (*AuthConfigs, error) {
+	m := daemonBlock(d)
+	if m == nil {
+		return c.AuthConfigs, nil
+	}
+
+	set, ok := m["registry_auth"].(*schema.Set)
+	if !ok || set.Len() == 0 {
+		return &AuthConfigs{}, nil
+	}
+
+	authConfigs, err := providerSetToRegistryAuth(set)
+	if err != nil {
+		return nil, fmt.Errorf("error loading daemon registry auth config: %w", err)
+	}
+	return authConfigs, nil
+}
+
+func contextHost(contextName string) (string, error) {
+	usr, err := user.Current()
+	if err != nil {
+		return "", fmt.Errorf("could not determine current user to look for docker contexts: %w", err)
+	}
+	host, err := getContextHost(contextName, usr.HomeDir)
+	if err != nil {
+		return "", fmt.Errorf("error loading Docker context '%s': %w", contextName, err)
+	}
+	return host, nil
 }
 
 // daemonCustomizeDiff replaces a resource when the daemon it lives on changes.
@@ -161,7 +189,7 @@ func daemonCustomizeDiff(_ context.Context, d *schema.ResourceDiff, meta interfa
 	}
 
 	oldRaw, newRaw := d.GetChange(daemonKey)
-	oldTarget, hadBlock := daemonTarget(oldRaw.([]interface{}))
+	oldTarget, hadBlock := blockTarget(oldRaw.([]interface{}))
 	if !hadBlock {
 		return nil
 	}
@@ -170,12 +198,13 @@ func daemonCustomizeDiff(_ context.Context, d *schema.ResourceDiff, meta interfa
 		return forceNewDaemon(d)
 	}
 
-	newTarget, hasBlock := daemonTarget(newRaw.([]interface{}))
+	newTarget, hasBlock := blockTarget(newRaw.([]interface{}))
 	if !hasBlock {
-		newTarget = meta.(*ProviderConfig).DefaultConfig.Host
+		c := meta.(*ProviderConfig)
+		newTarget = daemonTarget{context: c.DefaultContext, host: c.DefaultConfig.Host}
 	}
 
-	if oldTarget != newTarget {
+	if !oldTarget.same(newTarget) {
 		return forceNewDaemon(d)
 	}
 
@@ -194,18 +223,46 @@ func forceNewDaemon(d *schema.ResourceDiff) error {
 	return nil
 }
 
-// daemonTarget identifies the daemon a block points at, without resolving
-// contexts: a context is compared by name.
-func daemonTarget(blocks []interface{}) (string, bool) {
+// daemonTarget identifies a daemon by the context it was configured with, the
+// host, or both.
+type daemonTarget struct {
+	context string
+	host    string
+}
+
+func blockTarget(blocks []interface{}) (daemonTarget, bool) {
 	if len(blocks) == 0 || blocks[0] == nil {
-		return "", false
+		return daemonTarget{}, false
 	}
 
 	m := blocks[0].(map[string]interface{})
-	if contextName, _ := m["context"].(string); contextName != "" {
-		return "context:" + contextName, true
+	contextName, _ := m["context"].(string)
+	host, _ := m["host"].(string)
+	return daemonTarget{context: contextName, host: host}, true
+}
+
+// same reports whether two targets are the same daemon. The same context name
+// is the same daemon; otherwise the hosts are compared, resolving a context to
+// its host. A context that cannot be resolved matches nothing.
+func (t daemonTarget) same(other daemonTarget) bool {
+	if t.context != "" && t.context == other.context {
+		return true
 	}
 
-	host, _ := m["host"].(string)
-	return host, true
+	host, err := t.resolvedHost()
+	if err != nil {
+		return false
+	}
+	otherHost, err := other.resolvedHost()
+	if err != nil {
+		return false
+	}
+	return host == otherHost
+}
+
+func (t daemonTarget) resolvedHost() (string, error) {
+	if t.host != "" || t.context == "" {
+		return t.host, nil
+	}
+	return contextHost(t.context)
 }

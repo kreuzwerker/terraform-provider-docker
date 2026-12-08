@@ -46,9 +46,9 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 		return diag.Errorf("failed to create Docker client: %v", err)
 	}
 
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.Errorf("resourceDockerRegistryImageCreate: unable to resolve daemon: %s", err)
+		return diag.Errorf("resourceDockerRegistryImageCreate: unable to load registry auth: %s", err)
 	}
 	name := d.Get("name").(string)
 	log.Printf("[DEBUG] Creating docker image %s", name)
@@ -91,9 +91,9 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 }
 
 func resourceDockerRegistryImageRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.Errorf("resourceDockerRegistryImageRead: unable to resolve daemon: %s", err)
+		return diag.Errorf("resourceDockerRegistryImageRead: unable to load registry auth: %s", err)
 	}
 	name := d.Get("name").(string)
 	pushOpts := createPushImageOptions(name)
@@ -124,9 +124,9 @@ func resourceDockerRegistryImageDelete(ctx context.Context, d *schema.ResourceDa
 	if d.Get("keep_remotely").(bool) {
 		return nil
 	}
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.Errorf("resourceDockerRegistryImageDelete: unable to resolve daemon: %s", err)
+		return diag.Errorf("resourceDockerRegistryImageDelete: unable to load registry auth: %s", err)
 	}
 	name := d.Get("name").(string)
 	pushOpts := createPushImageOptions(name)

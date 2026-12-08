@@ -83,9 +83,9 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("failed to create Docker client: %w", err))
 	}
-	_, authConfigs, err := meta.(*ProviderConfig).resolve(d)
+	authConfigs, err := meta.(*ProviderConfig).resolveRegistryAuth(d)
 	if err != nil {
-		return diag.FromErr(fmt.Errorf("failed to resolve Docker daemon: %w", err))
+		return diag.FromErr(fmt.Errorf("failed to load registry auth: %w", err))
 	}
 	image := d.Get("image").(string)
 	_, err = findImage(ctx, image, client, authConfigs, "")
