@@ -1087,6 +1087,7 @@ func resourceDockerContainer() *schema.Resource {
 							Default:          "0s",
 							Optional:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
+							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
 						"timeout": {
 							Type:             schema.TypeString,
@@ -1094,6 +1095,7 @@ func resourceDockerContainer() *schema.Resource {
 							Default:          "0s",
 							Optional:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
+							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
 						"start_period": {
 							Type:             schema.TypeString,
@@ -1101,6 +1103,7 @@ func resourceDockerContainer() *schema.Resource {
 							Default:          "0s",
 							Optional:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
+							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
 						"start_interval": {
 							Type:             schema.TypeString,
@@ -1108,6 +1111,7 @@ func resourceDockerContainer() *schema.Resource {
 							Default:          "0s",
 							Optional:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
+							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
 						"retries": {
 							Type:             schema.TypeInt,
@@ -1181,10 +1185,11 @@ func resourceDockerContainer() *schema.Resource {
 				ForceNew:    true,
 			},
 			"cpus": {
-				Type:        schema.TypeString,
-				Description: "Specify how much of the available CPU resources a container can use. e.g a value of 1.5 means the container is guaranteed at most one and a half of the CPUs. Has precedence over `cpu_period` and `cpu_quota`.",
-				Optional:    true,
-				ForceNew:    true,
+				Type:             schema.TypeString,
+				Description:      "Specify how much of the available CPU resources a container can use. e.g a value of 1.5 means the container is guaranteed at most one and a half of the CPUs. Has precedence over `cpu_period` and `cpu_quota`.",
+				Optional:         true,
+				ForceNew:         true,
+				DiffSuppressFunc: suppressEquivalentFloatRatio(),
 			},
 			"cpu_period": {
 				Type:             schema.TypeInt,
