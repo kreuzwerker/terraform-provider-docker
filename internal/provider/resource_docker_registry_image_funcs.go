@@ -376,10 +376,16 @@ func deleteDockerRegistryImage(pushOpts internalPushImageOptions, registryWithPr
 func getImageDigestWithFallback(opts internalPushImageOptions, serverAddress string, username, password string, insecureSkipVerify bool) (string, error) {
 	digest, err := getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, false)
 	if err != nil {
-		digest, err = getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, true)
-		if err != nil {
-			return "", fmt.Errorf("unable to get digest: %w", err)
+		fallbackDigest, fallbackErr := getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, true)
+		if fallbackErr != nil {
+			// The fallback asks for a schema v1 manifest, so a 404 there must not
+			// hide a different error (5xx, auth, ...) from the first request.
+			if errors.Is(fallbackErr, errRegistryImageNotFound) && !errors.Is(err, errRegistryImageNotFound) {
+				return "", fmt.Errorf("unable to get digest: %w", err)
+			}
+			return "", fmt.Errorf("unable to get digest: %w", fallbackErr)
 		}
+		digest = fallbackDigest
 	}
 	return digest, nil
 }
