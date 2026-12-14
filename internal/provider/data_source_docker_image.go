@@ -52,7 +52,7 @@ func dataSourceDockerImageRead(ctx context.Context, d *schema.ResourceData, meta
 		return diag.Errorf("did not find docker image '%s'", imageName)
 	}
 
-	repoDigest := determineRepoDigest(imageName, foundImage, preferredImageDigest(ctx, meta, client, foundImage))
+	repoDigest := determineRepoDigest(imageName, foundImage, preferredImageDigest(ctx, d, meta, client, foundImage))
 
 	d.SetId(foundImage.ID)
 	d.Set("name", imageName)
@@ -143,12 +143,12 @@ func determineRepoDigest(imageName string, imageToQuery *image.Summary, preferre
 // digests for an image. Docker reports the digest the image was pulled by, which is the digest
 // of the manifest list for a multi-platform image. Podman additionally reports the digest of the
 // platform specific manifest, so the one matching Docker and the registry has to be looked up.
-func preferredImageDigest(ctx context.Context, meta interface{}, client *client.Client, imageToQuery *image.Summary) string {
-	if len(imageToQuery.RepoDigests) < 2 || !isPodman(ctx, meta) {
+func preferredImageDigest(ctx context.Context, d daemonSettings, meta interface{}, client *client.Client, imageToQuery *image.Summary) string {
+	if len(imageToQuery.RepoDigests) < 2 || !isPodman(ctx, d, meta) {
 		return ""
 	}
 
-	digest, err := podmanImageManifestDigest(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), imageToQuery.ID)
+	digest, err := podmanImageManifestDigest(ctx, client, podmanVersion(ctx, d, meta), imageToQuery.ID)
 	if err != nil {
 		log.Printf("[WARN] could not determine the manifest digest of image '%s': %s", imageToQuery.ID, err)
 		return ""

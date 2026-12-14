@@ -120,12 +120,20 @@ func isConnectionClosedError(err error) bool {
 
 // NewClient returns a new Docker client.
 func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData) (*client.Client, error) {
-	var dockerClient *client.Client
-
 	config, err := c.resolveConfig(d)
 	if err != nil {
 		return nil, err
 	}
+
+	return c.makeClient(ctx, config)
+}
+
+// makeClient returns the Docker client for a connection, which is the one of the
+// provider or the one of a daemon block.
+func (c *ProviderConfig) makeClient(ctx context.Context, config Config) (*client.Client, error) {
+	var dockerClient *client.Client
+	var err error
+
 	configHash := config.Hash()
 	cached, found := c.clientCache.Load(configHash)
 
@@ -216,7 +224,7 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 			log.Printf("[WARN] Error connecting to Docker daemon. Is your endpoint a valid docker host? This warning will be changed to an error in the next major version. Error: %s", err)
 		} else {
 			engine := engineInfoFromVersion(version)
-			c.setEngine(engine)
+			c.setEngine(configHash, engine)
 			log.Printf("[DEBUG] Detected container engine. Podman: %t, Podman version: '%s'", engine.IsPodman, engine.PodmanVersion)
 		}
 	}
@@ -242,10 +250,12 @@ type ProviderConfig struct {
 	AuthConfigs    *AuthConfigs
 	clientCache    sync.Map
 
-	// engine is the detected container engine (Docker or Podman), nil until it is detected.
-	// Use Engine, IsPodman or PodmanVersion to access it.
-	engine      *EngineInfo
-	engineMutex sync.Mutex
+	// engines holds the detected container engine (Docker or Podman) of every daemon the
+	// provider connected to, by the hash of its connection. A resource with a daemon block
+	// may live on another engine than the one of the provider.
+	// Use Engine, IsPodman or PodmanVersion to access the engine of the provider and
+	// isPodman or podmanVersion for the engine of a resource.
+	engines sync.Map
 }
 
 // The registry address can be referenced in various places (registry auth, docker config file, image name)

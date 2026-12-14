@@ -932,17 +932,17 @@ func resourceDockerContainerCustomizeDiff(ctx context.Context, d *schema.Resourc
 		return nil
 	}
 
-	providerConfig, ok := meta.(*ProviderConfig)
-	if !ok || providerConfig == nil || !providerConfig.IsPodman(ctx) {
+	engine := daemonEngine(ctx, d, meta)
+	if !engine.IsPodman {
 		return nil
 	}
 	if ignoredSetting != nil {
 		return ignoredSetting
 	}
-	podmanVersion := providerConfig.PodmanVersion(ctx)
+	podmanVersion := engine.PodmanVersion
 
 	defaultRuntime := func() string {
-		dockerClient, err := providerConfig.MakeClient(ctx, nil)
+		dockerClient, err := meta.(*ProviderConfig).daemonClient(ctx, d)
 		if err != nil {
 			log.Printf("[DEBUG] failed to create the client to look up the default runtime of Podman: %s", err)
 			return ""

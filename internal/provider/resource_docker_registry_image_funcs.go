@@ -54,7 +54,7 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 	log.Printf("[DEBUG] Creating docker image %s", name)
 	if value, ok := d.GetOk("build"); ok {
 		for _, rawBuild := range value.(*schema.Set).List() {
-			shouldReturn, d1 := buildImage(ctx, rawBuild, client, name, isPodman(ctx, meta))
+			shouldReturn, d1 := buildImage(ctx, rawBuild, client, name, isPodman(ctx, d, meta))
 			if shouldReturn {
 				return d1
 			}
@@ -77,7 +77,7 @@ func resourceDockerRegistryImageCreate(ctx context.Context, d *schema.ResourceDa
 	}
 
 	err = pushDockerRegistryImage(ctx, client, pushOpts, authConfig.Username, authConfig.Password)
-	if isUnreadableEngineError(err) && isPodman(ctx, meta) {
+	if isUnreadableEngineError(err) && isPodman(ctx, d, meta) {
 		// Podman answered in a format the Docker client cannot read, so the push
 		// is repeated with a request which returns the reason of the failure.
 		log.Printf("[DEBUG] Could not read the error of Podman for the push of %s, pushing again: %s", pushOpts.FqName, err)

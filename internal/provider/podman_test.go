@@ -12,6 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 const (
@@ -174,7 +177,7 @@ func TestEngineDetection(t *testing.T) {
 
 			// the engine must be detected once and served from the cache afterwards
 			for i := 0; i < 3; i++ {
-				if actual := isPodman(ctx, providerConfig); actual != tc.expectedIsPodman {
+				if actual := isPodman(ctx, nil, providerConfig); actual != tc.expectedIsPodman {
 					t.Fatalf("Expected isPodman to be %t, got %t", tc.expectedIsPodman, actual)
 				}
 				if actual := providerConfig.PodmanVersion(ctx); actual != tc.expectedPodmanVersion {
@@ -208,7 +211,7 @@ func TestMakeClientPingsAgainAfterClosedConnection(t *testing.T) {
 	if _, err := providerConfig.MakeClient(ctx, nil); err != nil {
 		t.Fatalf("Expected no error creating the client after one closed connection, got %s", err)
 	}
-	if !isPodman(ctx, providerConfig) {
+	if !isPodman(ctx, nil, providerConfig) {
 		t.Fatalf("Expected the engine to be detected as Podman")
 	}
 
@@ -237,7 +240,7 @@ func TestEngineDetectionToleratesErrors(t *testing.T) {
 			if _, err := providerConfig.MakeClient(ctx, nil); err != nil {
 				t.Fatalf("Expected no error creating the client, got %s", err)
 			}
-			if isPodman(ctx, providerConfig) {
+			if isPodman(ctx, nil, providerConfig) {
 				t.Fatalf("Expected isPodman to be false if the engine cannot be detected")
 			}
 			if actual := providerConfig.PodmanVersion(ctx); actual != "" {
@@ -249,7 +252,7 @@ func TestEngineDetectionToleratesErrors(t *testing.T) {
 
 			// a failed detection must not be cached
 			engine.versionStatus.Store(http.StatusOK)
-			if !isPodman(ctx, providerConfig) {
+			if !isPodman(ctx, nil, providerConfig) {
 				t.Fatalf("Expected isPodman to be true once the version endpoint works")
 			}
 			if actual := providerConfig.PodmanVersion(ctx); actual != "4.9.3" {
@@ -264,7 +267,7 @@ func TestEngineDetectionToleratesErrors(t *testing.T) {
 				Host: "unix://" + filepath.Join(t.TempDir(), "missing.sock"),
 			},
 		}
-		if isPodman(context.Background(), providerConfig) {
+		if isPodman(context.Background(), nil, providerConfig) {
 			t.Fatalf("Expected isPodman to be false if the daemon is not reachable")
 		}
 	})
@@ -272,7 +275,7 @@ func TestEngineDetectionToleratesErrors(t *testing.T) {
 	t.Run("Should assume docker if the meta is not a provider config", func(t *testing.T) {
 		var nilConfig *ProviderConfig
 		for _, meta := range []interface{}{nil, "meta", nilConfig} {
-			if isPodman(context.Background(), meta) {
+			if isPodman(context.Background(), nil, meta) {
 				t.Fatalf("Expected isPodman to be false for meta %#v", meta)
 			}
 		}
@@ -290,7 +293,7 @@ func TestEngineDetectionConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !isPodman(ctx, providerConfig) {
+			if !isPodman(ctx, nil, providerConfig) {
 				failures.Add(1)
 			}
 		}()
@@ -576,6 +579,120 @@ func TestDefaultHost(t *testing.T) {
 		}
 		if host != "tcp://docker:2375" {
 			t.Fatalf("Expected the provider default to be tcp://docker:2375, got %s", host)
+		}
+	})
+}
+
+func TestEngineDetectionOfDaemonBlock(t *testing.T) {
+	ctx := context.Background()
+	dockerEngine := newFakeDockerEngine(t)
+	podmanEngine := newFakePodmanEngine(t)
+	podmanHost := podmanEngine.providerConfig(false).DefaultConfig.Host
+
+	// the provider is connected to Docker, the daemon block of the resource to Podman
+	providerConfig := dockerEngine.providerConfig(false)
+	withBlock := schema.TestResourceDataRaw(t, testDaemonResource().Schema, map[string]interface{}{
+		"name":   "x",
+		"daemon": []interface{}{map[string]interface{}{"host": podmanHost}},
+	})
+	withoutBlock := schema.TestResourceDataRaw(t, testDaemonResource().Schema, map[string]interface{}{
+		"name": "x",
+	})
+
+	// the order must not matter: the engine of one daemon is never taken for the one of another
+	for i := 0; i < 2; i++ {
+		if !isPodman(ctx, withBlock, providerConfig) {
+			t.Fatalf("Expected the daemon block to be detected as Podman")
+		}
+		if actual := podmanVersion(ctx, withBlock, providerConfig); actual != "4.9.3" {
+			t.Fatalf("Expected podman version '4.9.3' for the daemon block, got '%s'", actual)
+		}
+		if isPodman(ctx, withoutBlock, providerConfig) || isPodman(ctx, nil, providerConfig) || providerConfig.IsPodman(ctx) {
+			t.Fatalf("Expected the provider to be detected as Docker")
+		}
+		if actual := podmanVersion(ctx, withoutBlock, providerConfig); actual != "" {
+			t.Fatalf("Expected an empty podman version for the provider, got '%s'", actual)
+		}
+	}
+	if actual := podmanEngine.versionCalls.Load(); actual != 1 {
+		t.Fatalf("Expected exactly 1 version call to the daemon block, got %d", actual)
+	}
+	if actual := dockerEngine.versionCalls.Load(); actual != 1 {
+		t.Fatalf("Expected exactly 1 version call to the provider, got %d", actual)
+	}
+
+	if err := podmanUnsupportedError(ctx, withBlock, providerConfig, "docker_plugin", podmanNoPluginSupportReason); err == nil {
+		t.Fatalf("Expected an error for the daemon block on Podman, got none")
+	}
+	if err := podmanUnsupportedError(ctx, withoutBlock, providerConfig, "docker_plugin", podmanNoPluginSupportReason); err != nil {
+		t.Fatalf("Expected no error for the provider on Docker, got %v", err)
+	}
+}
+
+func TestEngineDetectionOfDaemonBlockDuringPlan(t *testing.T) {
+	ctx := context.Background()
+	podmanHost := newFakePodmanEngine(t).providerConfig(false).DefaultConfig.Host
+	expected := podmanUnsupportedMessage("docker_plugin", podmanNoPluginSupportReason)
+
+	// withDaemon must keep the CustomizeDiff of the resource next to the one of the daemon block
+	newResource := func() *schema.Resource {
+		r := testDaemonResource()
+		delete(r.Schema, daemonKey)
+		r.CustomizeDiff = podmanUnsupportedCustomizeDiff("docker_plugin", podmanNoPluginSupportReason)
+		return withDaemon(r)
+	}
+	plan := func(providerConfig *ProviderConfig, state map[string]string, daemon map[string]interface{}) (*terraform.InstanceDiff, error) {
+		config := map[string]interface{}{"name": "x"}
+		if daemon != nil {
+			config["daemon"] = []interface{}{daemon}
+		}
+		instanceState := &terraform.InstanceState{ID: "id", Attributes: state}
+		return newResource().SimpleDiff(ctx, instanceState, terraform.NewResourceConfigRaw(config), providerConfig)
+	}
+
+	t.Run("the daemon block is Podman, the provider Docker", func(t *testing.T) {
+		providerConfig := newFakeDockerEngine(t).providerConfig(false)
+
+		_, err := plan(providerConfig, map[string]string{"name": "x"}, map[string]interface{}{"host": podmanHost})
+		if err == nil || err.Error() != expected {
+			t.Fatalf("Expected the plan to fail with %q, got %v", expected, err)
+		}
+		if _, err := plan(providerConfig, map[string]string{"name": "x"}, nil); err != nil {
+			t.Fatalf("Expected the plan to pass without the daemon block, got %v", err)
+		}
+	})
+
+	t.Run("the daemon block is Docker, the provider Podman", func(t *testing.T) {
+		dockerHost := newFakeDockerEngine(t).providerConfig(false).DefaultConfig.Host
+		providerConfig := &ProviderConfig{DefaultConfig: &Config{Host: podmanHost}}
+
+		if _, err := plan(providerConfig, map[string]string{"name": "x"}, map[string]interface{}{"host": dockerHost}); err != nil {
+			t.Fatalf("Expected the plan to pass for the daemon block, got %v", err)
+		}
+		if _, err := plan(providerConfig, map[string]string{"name": "x"}, nil); err == nil || err.Error() != expected {
+			t.Fatalf("Expected the plan to fail with %q, got %v", expected, err)
+		}
+	})
+
+	t.Run("a host which is not known yet is treated as docker", func(t *testing.T) {
+		providerConfig := &ProviderConfig{DefaultConfig: &Config{Host: podmanHost}}
+
+		if _, err := plan(providerConfig, map[string]string{"name": "x"}, map[string]interface{}{"host": unknownValue}); err != nil {
+			t.Fatalf("Expected the plan to pass for an unknown host, got %v", err)
+		}
+	})
+
+	t.Run("the daemon block still replaces the resource", func(t *testing.T) {
+		providerConfig := newFakeDockerEngine(t).providerConfig(false)
+		dockerHost := providerConfig.DefaultConfig.Host
+		state := map[string]string{"name": "x", "daemon.#": "1", "daemon.0.host": "ssh://a"}
+
+		diff, err := plan(providerConfig, state, map[string]interface{}{"host": dockerHost})
+		if err != nil {
+			t.Fatalf("Expected the plan to pass, got %v", err)
+		}
+		if diff == nil || !diff.RequiresNew() {
+			t.Fatalf("Expected a changed host to replace the resource, got %#v", diff)
 		}
 	})
 }

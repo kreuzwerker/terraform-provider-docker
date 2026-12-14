@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/client"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 const (
@@ -51,41 +53,48 @@ func engineInfoFromVersion(version types.Version) EngineInfo {
 	return EngineInfo{}
 }
 
-// setEngine caches the detected engine for all further lookups.
-func (c *ProviderConfig) setEngine(engine EngineInfo) {
-	c.engineMutex.Lock()
-	defer c.engineMutex.Unlock()
-
-	c.engine = &engine
+// setEngine caches the detected engine of a daemon for all further lookups.
+func (c *ProviderConfig) setEngine(configHash uint64, engine EngineInfo) {
+	c.engines.Store(configHash, engine)
 }
 
-// cachedEngine returns the engine if it was already detected.
-func (c *ProviderConfig) cachedEngine() (EngineInfo, bool) {
-	c.engineMutex.Lock()
-	defer c.engineMutex.Unlock()
-
-	if c.engine == nil {
+// cachedEngine returns the engine of a daemon if it was already detected.
+func (c *ProviderConfig) cachedEngine(configHash uint64) (EngineInfo, bool) {
+	engine, ok := c.engines.Load(configHash)
+	if !ok {
 		return EngineInfo{}, false
 	}
 
-	return *c.engine, true
+	return engine.(EngineInfo), true
 }
 
 // Engine returns the container engine the provider is connected to. The engine is detected
 // once, either as part of the daemon check when the client is created or lazily on the first
 // call, and is cached afterwards. A failed detection is not cached, so it is retried on the next call.
 func (c *ProviderConfig) Engine(ctx context.Context) (EngineInfo, error) {
-	if engine, ok := c.cachedEngine(); ok {
+	return c.engineOf(ctx, *c.DefaultConfig)
+}
+
+// engineOf returns the container engine behind a connection, which is the one of the
+// provider or the one of a daemon block. See Engine.
+func (c *ProviderConfig) engineOf(ctx context.Context, config Config) (EngineInfo, error) {
+	configHash := config.Hash()
+	if engine, ok := c.cachedEngine(configHash); ok {
 		return engine, nil
 	}
 
-	dockerClient, err := c.MakeClient(ctx, nil)
+	if config.Host == "" {
+		// the host of a daemon block which is only known after apply
+		return EngineInfo{}, errors.New("the host of the daemon is not known yet")
+	}
+
+	dockerClient, err := c.makeClient(ctx, config)
 	if err != nil {
 		return EngineInfo{}, err
 	}
 
 	// creating the client detects the engine unless the daemon check is disabled
-	if engine, ok := c.cachedEngine(); ok {
+	if engine, ok := c.cachedEngine(configHash); ok {
 		return engine, nil
 	}
 
@@ -95,7 +104,7 @@ func (c *ProviderConfig) Engine(ctx context.Context) (EngineInfo, error) {
 	}
 
 	engine := engineInfoFromVersion(version)
-	c.setEngine(engine)
+	c.setEngine(configHash, engine)
 	log.Printf("[DEBUG] Detected container engine. Podman: %t, Podman version: '%s'", engine.IsPodman, engine.PodmanVersion)
 
 	return engine, nil
@@ -125,14 +134,71 @@ func (c *ProviderConfig) PodmanVersion(ctx context.Context) string {
 	return engine.PodmanVersion
 }
 
-// isPodman returns true if the provider meta is connected to Podman.
-func isPodman(ctx context.Context, meta interface{}) bool {
-	providerConfig, ok := meta.(*ProviderConfig)
-	if !ok || providerConfig == nil {
-		return false
+// daemonSettings is what a resource is read from to find the daemon it lives on:
+// a *schema.ResourceData, a *schema.ResourceDiff, or nil for the daemon of the provider.
+type daemonSettings interface {
+	GetOk(key string) (interface{}, bool)
+}
+
+// daemonConfig returns the connection for a resource like resolveConfig, during the plan as well.
+func (c *ProviderConfig) daemonConfig(d daemonSettings) (Config, error) {
+	switch v := d.(type) {
+	case *schema.ResourceData:
+		return c.resolveConfig(v)
+	case *schema.ResourceDiff:
+		if v == nil {
+			break
+		}
+		if raw, ok := v.GetOk(daemonKey); ok {
+			if blocks := raw.([]interface{}); len(blocks) > 0 && blocks[0] != nil {
+				return c.blockConfig(blocks[0].(map[string]interface{}))
+			}
+		}
 	}
 
-	return providerConfig.IsPodman(ctx)
+	return c.blockConfig(nil)
+}
+
+// daemonClient returns the Docker client for a resource like MakeClient, during the plan as well.
+func (c *ProviderConfig) daemonClient(ctx context.Context, d daemonSettings) (*client.Client, error) {
+	config, err := c.daemonConfig(d)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.makeClient(ctx, config)
+}
+
+// daemonEngine returns the container engine of the daemon a resource lives on: the one of
+// its daemon block when set, the one of the provider otherwise. If the engine cannot be
+// detected, Docker is assumed, so the behaviour for Docker never changes.
+func daemonEngine(ctx context.Context, d daemonSettings, meta interface{}) EngineInfo {
+	providerConfig, ok := meta.(*ProviderConfig)
+	if !ok || providerConfig == nil {
+		return EngineInfo{}
+	}
+
+	config, err := providerConfig.daemonConfig(d)
+	if err == nil {
+		var engine EngineInfo
+		if engine, err = providerConfig.engineOf(ctx, config); err == nil {
+			return engine
+		}
+	}
+	log.Printf("[WARN] Could not detect the container engine, assuming Docker: %s", err)
+
+	return EngineInfo{}
+}
+
+// isPodman returns true if the daemon a resource lives on is Podman.
+func isPodman(ctx context.Context, d daemonSettings, meta interface{}) bool {
+	return daemonEngine(ctx, d, meta).IsPodman
+}
+
+// podmanVersion returns the version of Podman if the daemon a resource lives on is Podman.
+// It is empty if the engine is Docker or cannot be detected.
+func podmanVersion(ctx context.Context, d daemonSettings, meta interface{}) string {
+	return daemonEngine(ctx, d, meta).PodmanVersion
 }
 
 // defaultHost returns the address of the daemon which is used if no 'host' is configured.

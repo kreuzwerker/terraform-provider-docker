@@ -388,7 +388,7 @@ func podmanNetworkCreateWarnings(d *schema.ResourceData, ignoredOptions []string
 // Swarm-scoped networks are rejected on Podman, so they fail at plan time.
 func resourceDockerNetworkCustomizeDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
 	if subject := podmanUnsupportedNetworkSetting(d.Get("driver").(string), d.Get("ingress").(bool)); subject != "" {
-		if err := podmanUnsupportedError(ctx, meta, subject, podmanNoSwarmModeReason); err != nil {
+		if err := podmanUnsupportedError(ctx, d, meta, subject, podmanNoSwarmModeReason); err != nil {
 			return err
 		}
 	}
@@ -403,7 +403,7 @@ func resourceDockerNetworkCustomizeDiff(ctx context.Context, d *schema.ResourceD
 	if !ipamConfigChanged && !optionsChanged {
 		return nil
 	}
-	if !isPodman(ctx, meta) {
+	if !isPodman(ctx, d, meta) {
 		return nil
 	}
 

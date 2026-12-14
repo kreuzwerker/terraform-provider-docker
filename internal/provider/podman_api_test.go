@@ -203,7 +203,7 @@ func TestPreferredImageDigest(t *testing.T) {
 		engine := newFakeEngineAPI(t, "1.41", podmanVersionResponse, libpodInspect)
 		providerConfig, dockerClient := engine.client(t)
 
-		if digest := preferredImageDigest(ctx, providerConfig, dockerClient, multipleDigests); digest != testPodmanManifestDigest {
+		if digest := preferredImageDigest(ctx, nil, providerConfig, dockerClient, multipleDigests); digest != testPodmanManifestDigest {
 			t.Fatalf("expected digest '%s', got '%s'", testPodmanManifestDigest, digest)
 		}
 		assertRequests(t, engine.recordedRequests(), "GET /v4.9.3/libpod/images/"+testPodmanImageID+"/json")
@@ -214,7 +214,7 @@ func TestPreferredImageDigest(t *testing.T) {
 		providerConfig, dockerClient := engine.client(t)
 
 		singleDigest := &image.Summary{ID: testPodmanImageID, RepoDigests: multipleDigests.RepoDigests[:1]}
-		if digest := preferredImageDigest(ctx, providerConfig, dockerClient, singleDigest); digest != "" {
+		if digest := preferredImageDigest(ctx, nil, providerConfig, dockerClient, singleDigest); digest != "" {
 			t.Fatalf("expected no digest, got '%s'", digest)
 		}
 		assertRequests(t, engine.recordedRequests())
@@ -224,7 +224,7 @@ func TestPreferredImageDigest(t *testing.T) {
 		engine := newFakeEngineAPI(t, "1.48", dockerVersionResponse, libpodInspect)
 		providerConfig, dockerClient := engine.client(t)
 
-		if digest := preferredImageDigest(ctx, providerConfig, dockerClient, multipleDigests); digest != "" {
+		if digest := preferredImageDigest(ctx, nil, providerConfig, dockerClient, multipleDigests); digest != "" {
 			t.Fatalf("expected no digest, got '%s'", digest)
 		}
 		assertRequests(t, engine.recordedRequests())
@@ -236,7 +236,7 @@ func TestPreferredImageDigest(t *testing.T) {
 		})
 		providerConfig, dockerClient := engine.client(t)
 
-		if digest := preferredImageDigest(ctx, providerConfig, dockerClient, multipleDigests); digest != "" {
+		if digest := preferredImageDigest(ctx, nil, providerConfig, dockerClient, multipleDigests); digest != "" {
 			t.Fatalf("expected no digest, got '%s'", digest)
 		}
 	})

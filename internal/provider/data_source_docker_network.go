@@ -160,7 +160,7 @@ func dataSourceDockerNetworkRead(ctx context.Context, d *schema.ResourceData, me
 	d.Set("options", network.Options)
 	d.Set("internal", network.Internal)
 	ipamConfigs := network.IPAM.Config
-	if isPodman(ctx, meta) {
+	if isPodman(ctx, d, meta) {
 		ipamConfigs = podmanIPAMConfigs(nil, ipamConfigs)
 	}
 	if err = d.Set("ipam_config", flattenIpamConfig(ipamConfigs)); err != nil {

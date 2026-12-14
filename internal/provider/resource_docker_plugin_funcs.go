@@ -17,7 +17,7 @@ import (
 )
 
 func resourceDockerPluginCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 		return diags
 	}
 
@@ -57,7 +57,7 @@ func resourceDockerPluginCreate(ctx context.Context, d *schema.ResourceData, met
 }
 
 func resourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 		return diags
 	}
 
@@ -85,7 +85,7 @@ func resourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta 
 }
 
 func resourceDockerPluginDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 		return diags
 	}
 
@@ -287,7 +287,7 @@ func pluginUpdate(ctx context.Context, d *schema.ResourceData, meta interface{})
 }
 
 func resourceDockerPluginUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 		return diags
 	}
 

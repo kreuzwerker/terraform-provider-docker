@@ -31,7 +31,7 @@ func resourceDockerNetworkCreate(ctx context.Context, d *schema.ResourceData, me
 	}
 
 	if subject := podmanUnsupportedNetworkSetting(d.Get("driver").(string), d.Get("ingress").(bool)); subject != "" {
-		if diags := podmanUnsupportedDiag(ctx, meta, subject, podmanNoSwarmModeReason); diags != nil {
+		if diags := podmanUnsupportedDiag(ctx, d, meta, subject, podmanNoSwarmModeReason); diags != nil {
 			return diags
 		}
 	}
@@ -87,7 +87,7 @@ func resourceDockerNetworkCreate(ctx context.Context, d *schema.ResourceData, me
 	d.SetId(retNetwork.ID)
 
 	var diags diag.Diagnostics
-	if isPodman(ctx, meta) {
+	if isPodman(ctx, d, meta) {
 		var ignoredOptions []string
 		if configuredOptions := d.Get("options").(map[string]interface{}); len(configuredOptions) > 0 {
 			// without the created network there is nothing to compare the options to
@@ -202,7 +202,7 @@ func resourceDockerNetworkReadRefreshFunc(ctx context.Context,
 		ipamOptions := retNetwork.IPAM.Options
 		ipamConfigs := retNetwork.IPAM.Config
 		options := retNetwork.Options
-		if isPodman(ctx, meta) {
+		if isPodman(ctx, d, meta) {
 			// Podman accepts but does not report the following settings, so they keep their configured value.
 			// Otherwise, they would force the replacement of the network with every plan.
 			configuredIpamConfigs := ipamConfigSetToIpamConfigs(d.Get("ipam_config").(*schema.Set))

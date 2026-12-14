@@ -30,7 +30,7 @@ type convergeConfig struct {
 // TF CRUD funcs
 // ///////////////
 func resourceDockerServiceCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 
@@ -90,7 +90,7 @@ func resourceDockerServiceCreate(ctx context.Context, d *schema.ResourceData, me
 }
 
 func resourceDockerServiceRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 
@@ -180,7 +180,7 @@ func resourceDockerServiceReadRefreshFunc(ctx context.Context,
 }
 
 func resourceDockerServiceUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 
@@ -242,7 +242,7 @@ func resourceDockerServiceUpdate(ctx context.Context, d *schema.ResourceData, me
 }
 
 func resourceDockerServiceDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 

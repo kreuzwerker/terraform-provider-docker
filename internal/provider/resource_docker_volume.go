@@ -173,7 +173,7 @@ func resourceDockerVolumeCustomizeDiff(ctx context.Context, d *schema.ResourceDi
 		return nil
 	}
 
-	return podmanUnsupportedError(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason)
+	return podmanUnsupportedError(ctx, d, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason)
 }
 
 func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
@@ -199,7 +199,7 @@ func resourceDockerVolumeCreate(ctx context.Context, d *schema.ResourceData, met
 
 	// Handle cluster volume options
 	if v, ok := d.GetOk("cluster"); ok {
-		if diags := podmanUnsupportedDiag(ctx, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason); diags != nil {
+		if diags := podmanUnsupportedDiag(ctx, d, meta, podmanClusterVolumeSubject, podmanNoSwarmModeReason); diags != nil {
 			return diags
 		}
 		if client.ClientVersion() < "1.42" {
@@ -325,7 +325,7 @@ func resourceDockerVolumeRead(ctx context.Context, d *schema.ResourceData, meta 
 	d.Set("labels", mapToLabelSet(volume.Labels))
 	d.Set("driver", volume.Driver)
 	driverOpts := volume.Options
-	if isPodman(ctx, meta) {
+	if isPodman(ctx, d, meta) {
 		driverOpts = podmanVolumeDriverOpts(d.Get("driver_opts").(map[string]interface{}), driverOpts)
 	}
 	d.Set("driver_opts", driverOpts)

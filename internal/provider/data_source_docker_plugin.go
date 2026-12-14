@@ -73,7 +73,7 @@ func getDataSourcePluginKey(d *schema.ResourceData) (string, error) {
 }
 
 func dataSourceDockerPluginRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 		return diags
 	}
 

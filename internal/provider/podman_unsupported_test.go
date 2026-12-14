@@ -25,7 +25,7 @@ func TestPodmanUnsupportedError(t *testing.T) {
 	t.Run("podman", func(t *testing.T) {
 		meta := newFakePodmanEngine(t).providerConfig(false)
 
-		err := podmanUnsupportedError(ctx, meta, "docker_plugin", podmanNoPluginSupportReason)
+		err := podmanUnsupportedError(ctx, nil, meta, "docker_plugin", podmanNoPluginSupportReason)
 		if err == nil {
 			t.Fatal("expected an error on Podman, got none")
 		}
@@ -33,7 +33,7 @@ func TestPodmanUnsupportedError(t *testing.T) {
 			t.Fatalf("expected error %q, got %q", expected, err.Error())
 		}
 
-		diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason)
+		diags := podmanUnsupportedDiag(ctx, nil, meta, "docker_plugin", podmanNoPluginSupportReason)
 		if len(diags) != 1 || diags[0].Severity != diag.Error || diags[0].Summary != expected {
 			t.Fatalf("expected one error diagnostic %q, got %#v", expected, diags)
 		}
@@ -46,10 +46,10 @@ func TestPodmanUnsupportedError(t *testing.T) {
 	t.Run("docker", func(t *testing.T) {
 		meta := newFakeDockerEngine(t).providerConfig(false)
 
-		if err := podmanUnsupportedError(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); err != nil {
+		if err := podmanUnsupportedError(ctx, nil, meta, "docker_plugin", podmanNoPluginSupportReason); err != nil {
 			t.Fatalf("expected no error on Docker, got %v", err)
 		}
-		if diags := podmanUnsupportedDiag(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
+		if diags := podmanUnsupportedDiag(ctx, nil, meta, "docker_plugin", podmanNoPluginSupportReason); diags != nil {
 			t.Fatalf("expected no diagnostics on Docker, got %#v", diags)
 		}
 		if err := podmanUnsupportedCustomizeDiff("docker_plugin", podmanNoPluginSupportReason)(ctx, nil, meta); err != nil {
@@ -62,10 +62,10 @@ func TestPodmanUnsupportedError(t *testing.T) {
 		meta := engine.providerConfig(false)
 		engine.server.Close()
 
-		if err := podmanUnsupportedError(ctx, meta, "docker_plugin", podmanNoPluginSupportReason); err != nil {
+		if err := podmanUnsupportedError(ctx, nil, meta, "docker_plugin", podmanNoPluginSupportReason); err != nil {
 			t.Fatalf("expected no error if the engine cannot be detected, got %v", err)
 		}
-		if err := podmanUnsupportedError(ctx, nil, "docker_plugin", podmanNoPluginSupportReason); err != nil {
+		if err := podmanUnsupportedError(ctx, nil, nil, "docker_plugin", podmanNoPluginSupportReason); err != nil {
 			t.Fatalf("expected no error without provider configuration, got %v", err)
 		}
 	})

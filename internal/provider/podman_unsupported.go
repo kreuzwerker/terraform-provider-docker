@@ -22,12 +22,12 @@ func podmanUnsupportedMessage(subject string, reason string) string {
 	return fmt.Sprintf("%s is not supported when the provider is connected to Podman: %s", subject, reason)
 }
 
-// podmanUnsupportedError returns an error if the provider is connected to Podman and nil
+// podmanUnsupportedError returns an error if the daemon of the resource is Podman and nil
 // otherwise. It is called before a feature is used that the Docker compatible API of Podman
 // lacks, so a clear error is reported instead of the opaque answer of the API.
 // It is meant for a schema.CustomizeDiffFunc, so the error is reported at plan time.
-func podmanUnsupportedError(ctx context.Context, meta interface{}, subject string, reason string) error {
-	if !isPodman(ctx, meta) {
+func podmanUnsupportedError(ctx context.Context, d daemonSettings, meta interface{}, subject string, reason string) error {
+	if !isPodman(ctx, d, meta) {
 		return nil
 	}
 
@@ -35,8 +35,8 @@ func podmanUnsupportedError(ctx context.Context, meta interface{}, subject strin
 }
 
 // podmanUnsupportedDiag is podmanUnsupportedError for the CRUD functions of a resource or a data source.
-func podmanUnsupportedDiag(ctx context.Context, meta interface{}, subject string, reason string) diag.Diagnostics {
-	if err := podmanUnsupportedError(ctx, meta, subject, reason); err != nil {
+func podmanUnsupportedDiag(ctx context.Context, d daemonSettings, meta interface{}, subject string, reason string) diag.Diagnostics {
+	if err := podmanUnsupportedError(ctx, d, meta, subject, reason); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -46,7 +46,7 @@ func podmanUnsupportedDiag(ctx context.Context, meta interface{}, subject string
 // podmanUnsupportedCustomizeDiff returns a schema.CustomizeDiffFunc for a resource which is
 // unsupported on Podman as a whole. It fails the plan, so nothing is applied half-way.
 func podmanUnsupportedCustomizeDiff(subject string, reason string) schema.CustomizeDiffFunc {
-	return func(ctx context.Context, _ *schema.ResourceDiff, meta interface{}) error {
-		return podmanUnsupportedError(ctx, meta, subject, reason)
+	return func(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+		return podmanUnsupportedError(ctx, d, meta, subject, reason)
 	}
 }

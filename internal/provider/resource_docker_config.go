@@ -60,7 +60,7 @@ func resourceDockerConfig() *schema.Resource {
 }
 
 func resourceDockerConfigCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 
@@ -93,7 +93,7 @@ func resourceDockerConfigCreate(ctx context.Context, d *schema.ResourceData, met
 }
 
 func resourceDockerConfigRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 
@@ -149,7 +149,7 @@ func getConfigDataBytes(d *schema.ResourceData) ([]byte, error) {
 }
 
 func resourceDockerConfigDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	if diags := podmanUnsupportedDiag(ctx, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_config", podmanNoSwarmModeReason); diags != nil {
 		return diags
 	}
 

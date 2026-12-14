@@ -40,7 +40,7 @@ func resourceDockerImageCreate(ctx context.Context, d *schema.ResourceData, meta
 
 	if value, ok := d.GetOk("build"); ok {
 		for _, rawBuild := range value.(*schema.Set).List() {
-			shouldReturn, d1 := buildImage(ctx, rawBuild, client, imageName, isPodman(ctx, meta))
+			shouldReturn, d1 := buildImage(ctx, rawBuild, client, imageName, isPodman(ctx, d, meta))
 			if shouldReturn {
 				return d1
 			}
@@ -126,7 +126,7 @@ func resourceDockerImageRead(ctx context.Context, d *schema.ResourceData, meta i
 		return nil
 	}
 
-	repoDigest := determineRepoDigest(imageName, foundImage, preferredImageDigest(ctx, meta, client, foundImage))
+	repoDigest := determineRepoDigest(imageName, foundImage, preferredImageDigest(ctx, d, meta, client, foundImage))
 
 	// TODO mavogel: remove the appended name from the ID
 	d.SetId(foundImage.ID + d.Get("name").(string))
@@ -215,8 +215,8 @@ func removeImage(ctx context.Context, d *schema.ResourceData, client *client.Cli
 
 	if foundImage != nil {
 		forceRemove := d.Get("force_remove").(bool)
-		if forceRemove && isPodman(ctx, meta) {
-			return forceRemovePodmanImage(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), imageName, foundImage)
+		if forceRemove && isPodman(ctx, d, meta) {
+			return forceRemovePodmanImage(ctx, client, podmanVersion(ctx, d, meta), imageName, foundImage)
 		}
 
 		imageDeleteResponseItems, err := client.ImageRemove(ctx, imageName, image.RemoveOptions{

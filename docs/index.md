@@ -133,6 +133,9 @@ resource "docker_container" "nginx" {
 }
 ```
 
+The engine is detected for every daemon the provider connects to. A resource with a [`daemon` block](#per-resource-daemon)
+is handled according to the engine of that daemon, so one provider can manage hosts with Docker and hosts with Podman.
+
 ### Enabling the Podman socket
 
 Unlike Docker, Podman has no daemon which runs all the time. The API is served by a service, which

@@ -567,7 +567,7 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 			dstPath := "/"
 			uploadContent := bytes.NewReader(buf.Bytes())
 			options := container.CopyToContainerOptions{
-				CopyUIDGID: uploadCopyUIDGID(owner, group, isPodman(ctx, meta)),
+				CopyUIDGID: uploadCopyUIDGID(owner, group, isPodman(ctx, d, meta)),
 			}
 			if err := client.CopyToContainer(ctx, retContainer.ID, dstPath, uploadContent, options); err != nil {
 				return diag.Errorf("Unable to upload volume content: %s", err)
@@ -665,7 +665,7 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 	}
 
 	var diags diag.Diagnostics
-	if isPodman(ctx, meta) {
+	if isPodman(ctx, d, meta) {
 		// Podman accepts some settings without applying them
 		createdContainer, err := client.ContainerInspect(ctx, retContainer.ID)
 		if err != nil {
@@ -674,7 +674,7 @@ func resourceDockerContainerCreate(ctx context.Context, d *schema.ResourceData, 
 			// the mode of the cgroup namespace is only reported by the native API of Podman
 			cgroupnsMode := ""
 			if d.Get("cgroupns_mode").(string) != "" {
-				cgroupnsMode, err = podmanContainerCgroupnsMode(ctx, client, meta.(*ProviderConfig).PodmanVersion(ctx), retContainer.ID)
+				cgroupnsMode, err = podmanContainerCgroupnsMode(ctx, client, podmanVersion(ctx, d, meta), retContainer.ID)
 				if err != nil {
 					log.Printf("[WARN] failed to read the cgroup namespace mode of the created container '%s': %s", retContainer.ID, err)
 				}
@@ -813,7 +813,7 @@ func resourceDockerContainerRead(ctx context.Context, d *schema.ResourceData, me
 	log.Printf("[DEBUG] Docker container inspect from stateFunc: %s", jsonObj)
 
 	// Podman reports some settings differently from Docker although they are as configured
-	podman := isPodman(ctx, meta)
+	podman := isPodman(ctx, d, meta)
 	if podman {
 		container = podmanContainerForState(d, container, newPodmanContainerLookups(ctx, client))
 	}
@@ -1141,8 +1141,8 @@ func resourceDockerContainerUpdate(ctx context.Context, d *schema.ResourceData, 
 			_, err = client.ContainerUpdate(ctx, d.Id(), updateConfig)
 			if err != nil {
 				// A version of Podman without the update endpoint answers with a plain 'Not Found'
-				if errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "no such container") && isPodman(ctx, meta) {
-					return diag.Errorf("Unable to update a container: Podman %s does not support updating a container in place. Replace the container to apply the change, e.g. with 'terraform apply -replace': %v", meta.(*ProviderConfig).PodmanVersion(ctx), err)
+				if errdefs.IsNotFound(err) && !containsIgnorableErrorMessage(err.Error(), "no such container") && isPodman(ctx, d, meta) {
+					return diag.Errorf("Unable to update a container: Podman %s does not support updating a container in place. Replace the container to apply the change, e.g. with 'terraform apply -replace': %v", podmanVersion(ctx, d, meta), err)
 				}
 				return diag.Errorf("Unable to update a container: %v", err)
 			}
