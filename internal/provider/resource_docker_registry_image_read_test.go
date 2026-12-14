@@ -12,12 +12,6 @@ import (
 
 const schemaV1Manifest = "application/vnd.docker.distribution.manifest.v1+prettyjws"
 
-// fakeRegistry answers every manifest request with the given status.
-func fakeRegistry(t *testing.T, status int) (string, *ProviderConfig) {
-	t.Helper()
-	return fakeRegistryWithFallback(t, status, status)
-}
-
 // fakeRegistryWithFallback answers the first manifest request with status and
 // the schema v1 fallback request with fallbackStatus.
 func fakeRegistryWithFallback(t *testing.T, status, fallbackStatus int) (string, *ProviderConfig) {
