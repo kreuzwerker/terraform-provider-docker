@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -112,9 +113,12 @@ func resourceDockerRegistryImageRead(ctx context.Context, d *schema.ResourceData
 	insecureSkipVerify := d.Get("insecure_skip_verify").(bool)
 	digest, err := getImageDigestWithFallback(pushOpts, authConfig.ServerAddress, authConfig.Username, authConfig.Password, insecureSkipVerify)
 	if err != nil {
-		log.Printf("Got error getting registry image digest: %s", err)
-		d.SetId("")
-		return nil
+		if errors.Is(err, errRegistryImageNotFound) {
+			log.Printf("[WARN] Image %s not found in registry, removing it from state: %s", name, err)
+			d.SetId("")
+			return nil
+		}
+		return diag.Errorf("resourceDockerRegistryImageRead: unable to get the digest of %s: %s", name, err)
 	}
 	d.Set("sha256_digest", digest)
 	return nil
@@ -381,10 +385,16 @@ func deleteDockerRegistryImage(pushOpts internalPushImageOptions, registryWithPr
 func getImageDigestWithFallback(opts internalPushImageOptions, serverAddress string, username, password string, insecureSkipVerify bool) (string, error) {
 	digest, err := getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, false)
 	if err != nil {
-		digest, err = getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, true)
-		if err != nil {
-			return "", fmt.Errorf("unable to get digest: %s", err)
+		fallbackDigest, fallbackErr := getImageDigest(opts.Registry, serverAddress, opts.Repository, opts.Tag, username, password, insecureSkipVerify, true)
+		if fallbackErr != nil {
+			// The fallback asks for a schema v1 manifest, so a 404 there must not
+			// hide a different error (5xx, auth, ...) from the first request.
+			if errors.Is(fallbackErr, errRegistryImageNotFound) && !errors.Is(err, errRegistryImageNotFound) {
+				return "", fmt.Errorf("unable to get digest: %w", err)
+			}
+			return "", fmt.Errorf("unable to get digest: %w", fallbackErr)
 		}
+		digest = fallbackDigest
 	}
 	return digest, nil
 }
