@@ -35,7 +35,7 @@ func TestAccDockerConfig_basic(t *testing.T) {
 	}
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		CheckDestroy: func(state *terraform.State) error {
 			return testCheckDockerConfigDestroy(ctx, state)
@@ -67,7 +67,7 @@ func TestAccDockerConfig_basic(t *testing.T) {
 func TestAccDockerConfig_basicUpdatable(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		CheckDestroy: func(state *terraform.State) error {
 			return testCheckDockerConfigDestroy(ctx, state)
@@ -117,7 +117,7 @@ func TestAccDockerConfig_basicUpdatable(t *testing.T) {
 func TestAccDockerConfig_labels(t *testing.T) {
 	ctx := context.Background()
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t) },
+		PreCheck:          func() { testAccPreCheck(t); skipIfPodman(t, podmanNoSwarmReason) },
 		ProviderFactories: providerFactories,
 		CheckDestroy: func(state *terraform.State) error {
 			return testCheckDockerConfigDestroy(ctx, state)

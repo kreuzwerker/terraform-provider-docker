@@ -21,6 +21,10 @@ func TestAccDockerLogsDataSource_basic(t *testing.T) {
 					resource.TestCheckResourceAttr("data.docker_logs.logs_basic", "logs_list_string.2", "Hello World"),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, DATA_SOURCE, "docker_logs", "testAccDockerLogsDataSourceBasic"),
+				PlanOnly: true,
+			},
 		},
 	})
 }

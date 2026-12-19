@@ -17,6 +17,7 @@ func resourceDockerNetwork() *schema.Resource {
 		CreateContext: resourceDockerNetworkCreate,
 		ReadContext:   resourceDockerNetworkRead,
 		DeleteContext: resourceDockerNetworkDelete,
+		CustomizeDiff: resourceDockerNetworkCustomizeDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},

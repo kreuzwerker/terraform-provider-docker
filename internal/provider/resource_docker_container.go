@@ -22,6 +22,7 @@ func resourceDockerContainer() *schema.Resource {
 		ReadContext:   resourceDockerContainerRead,
 		UpdateContext: resourceDockerContainerUpdate,
 		DeleteContext: resourceDockerContainerDelete,
+		CustomizeDiff: resourceDockerContainerCustomizeDiff,
 		MigrateState:  resourceDockerContainerMigrateState,
 		SchemaVersion: 2,
 		Importer: &schema.ResourceImporter{
@@ -59,6 +60,7 @@ func resourceDockerContainer() *schema.Resource {
 				Description: "If `true`, then the container will be automatically removed when it exits. Defaults to `false`.",
 				Default:     false,
 				Optional:    true,
+				ForceNew:    true,
 			},
 
 			"read_only": {
@@ -336,27 +338,32 @@ func resourceDockerContainer() *schema.Resource {
 							Type:        schema.TypeString,
 							Description: "Container path",
 							Required:    true,
+							ForceNew:    true,
 						},
 						"source": {
 							Type:        schema.TypeString,
 							Description: "Mount source (e.g. a volume name, a host path).",
 							Optional:    true,
+							ForceNew:    true,
 						},
 						"type": {
 							Type:             schema.TypeString,
 							Description:      "The mount type",
 							Required:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateStringMatchesPattern(`^(bind|volume|tmpfs)$`),
 						},
 						"read_only": {
 							Type:        schema.TypeBool,
 							Description: "Whether the mount should be read-only.",
 							Optional:    true,
+							ForceNew:    true,
 						},
 						"bind_options": {
 							Type:        schema.TypeList,
 							Description: "Optional configuration for the bind type.",
 							Optional:    true,
+							ForceNew:    true,
 							MaxItems:    1,
 							Elem: &schema.Resource{
 								Schema: map[string]*schema.Schema{
@@ -364,6 +371,7 @@ func resourceDockerContainer() *schema.Resource {
 										Type:             schema.TypeString,
 										Description:      "A propagation mode with the value.",
 										Optional:         true,
+										ForceNew:         true,
 										ValidateDiagFunc: validateStringMatchesPattern(`^(private|rprivate|shared|rshared|slave|rslave)$`),
 									},
 								},
@@ -373,6 +381,7 @@ func resourceDockerContainer() *schema.Resource {
 							Type:        schema.TypeList,
 							Description: "Optional configuration for the volume type.",
 							Optional:    true,
+							ForceNew:    true,
 							MaxItems:    1,
 							Elem: &schema.Resource{
 								Schema: map[string]*schema.Schema{
@@ -380,22 +389,26 @@ func resourceDockerContainer() *schema.Resource {
 										Type:        schema.TypeBool,
 										Description: "Populate volume with data from the target.",
 										Optional:    true,
+										ForceNew:    true,
 									},
 									"labels": {
 										Type:        schema.TypeSet,
 										Description: "User-defined key/value metadata.",
 										Optional:    true,
+										ForceNew:    true,
 										Elem:        labelSchema,
 									},
 									"driver_name": {
 										Type:        schema.TypeString,
 										Description: "Name of the driver to use to create the volume.",
 										Optional:    true,
+										ForceNew:    true,
 									},
 									"driver_options": {
 										Type:        schema.TypeMap,
 										Description: "key/value map of driver specific options.",
 										Optional:    true,
+										ForceNew:    true,
 										Elem:        &schema.Schema{Type: schema.TypeString},
 									},
 									"subpath": {
@@ -419,11 +432,13 @@ func resourceDockerContainer() *schema.Resource {
 										Type:        schema.TypeInt,
 										Description: "The size for the tmpfs mount in bytes.",
 										Optional:    true,
+										ForceNew:    true,
 									},
 									"mode": {
 										Type:        schema.TypeInt,
 										Description: "The permission mode for the tmpfs mount in an integer.",
 										Optional:    true,
+										ForceNew:    true,
 									},
 								},
 							},
@@ -483,6 +498,7 @@ func resourceDockerContainer() *schema.Resource {
 				Type:        schema.TypeMap,
 				Description: "A map of container directories which should be replaced by `tmpfs mounts`, and their corresponding mount options.",
 				Optional:    true,
+				ForceNew:    true,
 			},
 			"ports": {
 				Type:        schema.TypeList,
@@ -1038,14 +1054,14 @@ func resourceDockerContainer() *schema.Resource {
 						},
 						"owner": {
 							Type:        schema.TypeString,
-							Description: "The owner of the file in the container. Names are resolved using the Terraform host's user database; numeric IDs can be used directly.",
+							Description: "The owner of the file in the container. Names are resolved using the Terraform host's user database, `root` always is `0`; numeric IDs can be used directly.",
 							Default:     "",
 							Optional:    true,
 							ForceNew:    true,
 						},
 						"group": {
 							Type:        schema.TypeString,
-							Description: "The group of the file in the container. Names are resolved using the Terraform host's group database; numeric IDs can be used directly.",
+							Description: "The group of the file in the container. Names are resolved using the Terraform host's group database, `root` always is `0`; numeric IDs can be used directly.",
 							Default:     "",
 							Optional:    true,
 							ForceNew:    true,
@@ -1079,6 +1095,7 @@ func resourceDockerContainer() *schema.Resource {
 							Type:        schema.TypeList,
 							Description: "Command to run to check health. For example, to run `curl -f localhost/health` set the command to be `[\"CMD\", \"curl\", \"-f\", \"localhost/health\"]`. It works in the same way, and has the same default values, as the HEALTHCHECK Dockerfile instruction set by the service's Docker image. Your Compose file can override the values set in the Dockerfile.",
 							Optional:    true,
+							ForceNew:    true,
 							Elem:        &schema.Schema{Type: schema.TypeString},
 						},
 						"interval": {
@@ -1086,6 +1103,7 @@ func resourceDockerContainer() *schema.Resource {
 							Description:      "Time between running the check (ms|s|m|h). Defaults to `0s`.",
 							Default:          "0s",
 							Optional:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
 							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
@@ -1094,6 +1112,7 @@ func resourceDockerContainer() *schema.Resource {
 							Description:      "Maximum time to allow one check to run (ms|s|m|h). Defaults to `0s`.",
 							Default:          "0s",
 							Optional:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
 							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
@@ -1102,6 +1121,7 @@ func resourceDockerContainer() *schema.Resource {
 							Description:      "Start period for the container to initialize before counting retries towards unstable (ms|s|m|h). Defaults to `0s`.",
 							Default:          "0s",
 							Optional:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
 							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
@@ -1110,6 +1130,7 @@ func resourceDockerContainer() *schema.Resource {
 							Description:      "Interval before the healthcheck starts (ms|s|m|h). Defaults to `0s`.",
 							Default:          "0s",
 							Optional:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateDurationGeq0(),
 							DiffSuppressFunc: suppressEquivalentDuration(),
 						},
@@ -1118,6 +1139,7 @@ func resourceDockerContainer() *schema.Resource {
 							Description:      "Consecutive failures needed to report unhealthy. Defaults to `0`.",
 							Default:          0,
 							Optional:         true,
+							ForceNew:         true,
 							ValidateDiagFunc: validateIntegerGeqThan(0),
 						},
 					},
@@ -1157,6 +1179,7 @@ func resourceDockerContainer() *schema.Resource {
 				Description: "Configured whether an init process should be injected for this container. If unset this will default to the `dockerd` defaults.",
 				Optional:    true,
 				Computed:    true,
+				ForceNew:    true,
 			},
 			"tty": {
 				Type:        schema.TypeBool,
@@ -1195,12 +1218,14 @@ func resourceDockerContainer() *schema.Resource {
 				Type:             schema.TypeInt,
 				Description:      "Specify the CPU CFS scheduler period (in microseconds), which is used alongside `cpu-quota`. Is ignored if `cpus` is set.",
 				Optional:         true,
+				ForceNew:         true,
 				ValidateDiagFunc: validateIntegerGeqThan(0),
 			},
 			"cpu_quota": {
 				Type:             schema.TypeInt,
 				Description:      "Impose a CPU CFS quota on the container (in microseconds). The number of microseconds per `cpu-period` that the container is limited to before throttled. Is ignored if `cpus` is set.",
 				Optional:         true,
+				ForceNew:         true,
 				ValidateDiagFunc: validateIntegerGeqThan(0),
 			},
 			"cgroupns_mode": {
@@ -1233,6 +1258,10 @@ func suppressIfPortsDidNotChangeForMigrationV0ToV1() schema.SchemaDiffSuppressFu
 			return false
 		}
 		log.Printf("[DEBUG] suppress diff ports: old and new have same length")
+		// the same ports in another order, e.g. one container port which is published several times
+		if containerPortsEquivalent(portsOld, portsNew) {
+			return true
+		}
 
 		for _, portOld := range portsOld {
 			portOldMapped := portOld.(map[string]interface{})

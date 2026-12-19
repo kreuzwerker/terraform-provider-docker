@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -108,14 +109,31 @@ func defaultPooledTransport() *http.Transport {
 	return transport
 }
 
+// isConnectionClosedError reports whether the server closed the connection without answering the request.
+func isConnectionClosedError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.HasSuffix(err.Error(), ": EOF")
+}
+
 // NewClient returns a new Docker client.
 func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData) (*client.Client, error) {
-	var dockerClient *client.Client
-
 	config, err := c.resolveConfig(d)
 	if err != nil {
 		return nil, err
 	}
+
+	return c.makeClient(ctx, config)
+}
+
+// makeClient returns the Docker client for a connection, which is the one of the
+// provider or the one of a daemon block.
+func (c *ProviderConfig) makeClient(ctx context.Context, config Config) (*client.Client, error) {
+	var dockerClient *client.Client
+	var err error
+
 	configHash := config.Hash()
 	cached, found := c.clientCache.Load(configHash)
 
@@ -192,12 +210,22 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 		log.Printf("[DEBUG] Skipping Docker daemon check")
 	} else {
 		_, err = dockerClient.Ping(ctx)
+		if isConnectionClosedError(err) {
+			// A socket activated service, like the one of Podman, may accept the connection while it shuts
+			// down after being idle. The next connection starts it again.
+			log.Printf("[DEBUG] The connection was closed while pinging %s, trying again: %s", config.Host, err)
+			_, err = dockerClient.Ping(ctx)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("Error pinging Docker server, please make sure that %s is reachable and has a  '_ping' endpoint. Error: %s", config.Host, err)
 		}
-		_, err = dockerClient.ServerVersion(ctx)
+		version, err := dockerClient.ServerVersion(ctx)
 		if err != nil {
 			log.Printf("[WARN] Error connecting to Docker daemon. Is your endpoint a valid docker host? This warning will be changed to an error in the next major version. Error: %s", err)
+		} else {
+			engine := engineInfoFromVersion(version)
+			c.setEngine(configHash, engine)
+			log.Printf("[DEBUG] Detected container engine. Podman: %t, Podman version: '%s'", engine.IsPodman, engine.PodmanVersion)
 		}
 	}
 
@@ -221,6 +249,13 @@ type ProviderConfig struct {
 	Hosts          map[string]*schema.ResourceData
 	AuthConfigs    *AuthConfigs
 	clientCache    sync.Map
+
+	// engines holds the detected container engine (Docker or Podman) of every daemon the
+	// provider connected to, by the hash of its connection. A resource with a daemon block
+	// may live on another engine than the one of the provider.
+	// Use Engine, IsPodman or PodmanVersion to access the engine of the provider and
+	// isPodman or podmanVersion for the engine of a resource.
+	engines sync.Map
 }
 
 // The registry address can be referenced in various places (registry auth, docker config file, image name)

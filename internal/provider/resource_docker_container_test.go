@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -60,6 +60,12 @@ func TestAccDockerContainer_private_image(t *testing.T) {
 func TestAccDockerContainer_basic(t *testing.T) {
 	resourceName := "docker_container.foo"
 	var c container.InspectResponse
+
+	updateConfig := loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUpdateConfig")
+	if testAccRunsOnRootlessPodman(t) {
+		// rootless Podman cannot pin a container to CPUs: the cpuset cgroup controller is not delegated to users
+		updateConfig = strings.ReplaceAll(updateConfig, `cpu_set         = "0-1"`, "")
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:          func() { testAccPreCheck(t) },
 		ProviderFactories: providerFactories,
@@ -71,10 +77,20 @@ func TestAccDockerContainer_basic(t *testing.T) {
 				),
 			},
 			{
-				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUpdateConfig"),
+				// Docker and Podman 5 update the container in place, older versions of Podman replace it
+				Config: updateConfig,
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning(resourceName, &c),
+					resource.TestCheckResourceAttr(resourceName, "restart", "on-failure"),
+					resource.TestCheckResourceAttr(resourceName, "max_retry_count", "5"),
+					resource.TestCheckResourceAttr(resourceName, "cpu_shares", "32"),
+					resource.TestCheckResourceAttr(resourceName, "memory", "512"),
+					resource.TestCheckResourceAttr(resourceName, "memory_swap", "2048"),
 				),
+			},
+			{
+				Config:   updateConfig,
+				PlanOnly: true,
 			},
 			{
 				ResourceName:      "docker_container.foo",
@@ -202,6 +218,10 @@ func TestAccDockerContainer_2networks_withmode(t *testing.T) {
 					resource.TestCheckResourceAttrSet("docker_container.bar", "network_data.0.gateway"),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainer2NetworksConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -223,7 +243,12 @@ func TestAccDockerContainer_volume(t *testing.T) {
 				return fmt.Errorf("Bad destination on mount: expected /tmp/volume, got %q", v.Destination)
 			}
 
-			if v.Mode != "rw" {
+			// Podman does not report the mode of a mount
+			if testAccIsPodman(t) {
+				if !v.RW {
+					return fmt.Errorf("Bad mode on mount: expected a writable mount")
+				}
+			} else if v.Mode != "rw" {
 				return fmt.Errorf("Bad mode on mount: expected rw, got %q", v.Mode)
 			}
 
@@ -244,6 +269,10 @@ func TestAccDockerContainer_volume(t *testing.T) {
 					testCheck,
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerVolumeConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -252,8 +281,16 @@ func TestAccDockerContainer_mounts(t *testing.T) {
 	var c container.InspectResponse
 
 	testCheck := func(*terraform.State) error {
-		if len(c.Mounts) != 2 {
-			return fmt.Errorf("Incorrect number of mounts: expected 2, got %d", len(c.Mounts))
+		expectedMounts := 2
+		if testAccIsPodman(t) {
+			// Podman does not list tmpfs mounts as mounts, only in the host config
+			expectedMounts = 1
+			if _, ok := c.HostConfig.Tmpfs["/mount/tmpfs"]; !ok {
+				return fmt.Errorf("tmpfs mount /mount/tmpfs not found: %v", c.HostConfig.Tmpfs)
+			}
+		}
+		if len(c.Mounts) != expectedMounts {
+			return fmt.Errorf("Incorrect number of mounts: expected %d, got %d", expectedMounts, len(c.Mounts))
 		}
 
 		for _, v := range c.Mounts {
@@ -274,7 +311,13 @@ func TestAccDockerContainer_mounts(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo_mounts", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo_mounts", "mounts.#", "2"),
+					resource.TestCheckNoResourceAttr("docker_container.foo_mounts", "tmpfs.%"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerMountsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -306,7 +349,12 @@ func TestAccDockerContainer_tmpfs(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "tmpfs./mount/tmpfs", "rw,noexec,nosuid"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerTmpfsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -316,6 +364,18 @@ func TestAccDockerContainer_sysctls(t *testing.T) {
 	var c container.InspectResponse
 
 	testCheck := func(*terraform.State) error {
+		// Podman does not report the sysctls of a container, so the kernel parameter is read in the container
+		if testAccIsPodman(t) {
+			out, err := testAccContainerCLI(t, "exec", c.ID, "cat", "/proc/sys/net/ipv4/ip_forward").Output()
+			if err != nil {
+				return fmt.Errorf("Unable to read the sysctl net.ipv4.ip_forward in the container: %s", err)
+			}
+			if value := strings.TrimSpace(string(out)); value != "1" {
+				return fmt.Errorf("Bad value for sysctl net.ipv4.ip_forward: expected 1, got %s", value)
+			}
+			return nil
+		}
+
 		if len(c.HostConfig.Sysctls) != 1 {
 			return fmt.Errorf("Incorrect number of sysctls: expected 1, got %d", len(c.HostConfig.Sysctls))
 		}
@@ -340,7 +400,12 @@ func TestAccDockerContainer_sysctls(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "sysctls.net.ipv4.ip_forward", "1"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerSysctlsConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -654,7 +719,11 @@ func TestAccDockerContainer_customized(t *testing.T) {
 	}
 
 	resource.Test(t, resource.TestCase{
-		PreCheck:          func() { testAccPreCheck(t); testAccCheckSwapLimit(t) },
+		PreCheck: func() {
+			testAccPreCheck(t)
+			skipIfPodman(t, podmanCustomizedContainerReason)
+			testAccCheckSwapLimit(t)
+		},
 		ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
 			{
@@ -668,6 +737,11 @@ func TestAccDockerContainer_customized(t *testing.T) {
 		},
 	})
 }
+
+// podmanCustomizedContainerReason is the reason to skip TestAccDockerContainer_customized on Podman.
+// TestAccDockerContainer_noDriftRuntime covers the same attributes on both engines.
+const podmanCustomizedContainerReason = "the test uses settings only Docker accepts, e.g. the user namespace mode 'testuser:231072:65536' " +
+	"('unrecognized namespace mode' on Podman), and compares the raw response of the engine, which Podman spells differently"
 
 func testAccCheckSwapLimit(t *testing.T) {
 	ctx := context.Background()
@@ -765,6 +839,68 @@ func TestAccDockerContainer_uploadPermission(t *testing.T) {
 	})
 }
 
+// TestAccDockerContainer_uploadOwner checks that an uploaded file belongs to the configured owner and group.
+func TestAccDockerContainer_uploadOwner(t *testing.T) {
+	var c container.InspectResponse
+	ctx := context.Background()
+
+	testCheck := func(*terraform.State) error {
+		client, err := testAccProvider.Meta().(*ProviderConfig).MakeClient(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to create Docker client: %w", err)
+		}
+
+		// the owner is checked inside the container: Podman does not report it in a downloaded archive
+		exec, err := client.ContainerExecCreate(ctx, c.ID, container.ExecOptions{
+			Cmd: []string{"sh", "-c", `test "$(stat -c %u:%g /terraform/test.txt)" = 1000:1001`},
+		})
+		if err != nil {
+			return fmt.Errorf("Unable to create a exec instance on container: %s", err)
+		}
+
+		// Podman refuses to start an exec instance without an attached stream unless it is detached
+		if err := client.ContainerExecStart(ctx, exec.ID, container.ExecStartOptions{Detach: testAccIsPodman(t)}); err != nil {
+			return fmt.Errorf("Unable to run exec a instance on container: %s", err)
+		}
+
+		// a detached exec instance is still running when the start call returns
+		execDeadline := time.Now().Add(30 * time.Second)
+		for {
+			execInspect, err := client.ContainerExecInspect(ctx, exec.ID)
+			if err != nil {
+				return fmt.Errorf("Unable to inspect the exec instance on container: %s", err)
+			}
+			if !execInspect.Running {
+				if execInspect.ExitCode != 0 {
+					return fmt.Errorf("File ownership is incorrect: expected 1000:1001")
+				}
+				return nil
+			}
+			if time.Now().After(execDeadline) {
+				return fmt.Errorf("exec instance on container is still running after 30 seconds")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerUploadConfigOwner"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.0.owner", "1000"),
+					resource.TestCheckResourceAttr("docker_container.foo", "upload.0.group", "1001"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDockerContainer_uploadSource(t *testing.T) {
 	var c container.InspectResponse
 	ctx := context.Background()
@@ -806,7 +942,7 @@ func TestAccDockerContainer_uploadSource(t *testing.T) {
 
 		// we directly exec the container and print the creation timestamp
 		// which is easier to use the native docker sdk, by creating, running and attaching a reader to the command.
-		execResponse, err := exec.Command("docker", "exec", "-t", "tf-test", "find", "/terraform", "-maxdepth", "1", "-name", "test.txt", "-printf", "%CY-%Cm-%Cd").Output()
+		execResponse, err := testAccContainerCLI(t, "exec", "-t", "tf-test", "find", "/terraform", "-maxdepth", "1", "-name", "test.txt", "-printf", "%CY-%Cm-%Cd").Output()
 		if err != nil {
 			return fmt.Errorf("Unable to exec command: %s", err)
 		}
@@ -1058,9 +1194,26 @@ func TestAccDockerContainer_device(t *testing.T) {
 			return fmt.Errorf("Unable to create a exec instance on container: %s", err)
 		}
 
-		startExecOpts := container.ExecStartOptions{}
+		// Podman refuses to start an exec instance without an attached stream unless it is detached
+		startExecOpts := container.ExecStartOptions{Detach: testAccIsPodman(t)}
 		if err := client.ContainerExecStart(ctx, exec.ID, startExecOpts); err != nil {
 			return fmt.Errorf("Unable to run exec a instance on container: %s", err)
+		}
+
+		// a detached exec instance is still running when the start call returns
+		execDeadline := time.Now().Add(30 * time.Second)
+		for {
+			execInspect, err := client.ContainerExecInspect(ctx, exec.ID)
+			if err != nil {
+				return fmt.Errorf("Unable to inspect the exec instance on container: %s", err)
+			}
+			if !execInspect.Running {
+				break
+			}
+			if time.Now().After(execDeadline) {
+				return fmt.Errorf("exec instance on container is still running after 30 seconds")
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 
 		srcPath := "/tmp/test.txt"
@@ -1101,6 +1254,41 @@ func TestAccDockerContainer_device(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "devices.#", "2"),
+				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerDeviceConfig"),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_hostIPv6 checks that an extra host with an IPv6 address does not cause a diff.
+func TestAccDockerContainer_hostIPv6(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		extraHosts := strings.Join(c.HostConfig.ExtraHosts, " ")
+		if !strings.Contains(extraHosts, "testhost6:fd00::7") || !strings.Contains(extraHosts, "testhost:10.0.1.0") {
+			return fmt.Errorf("Container doesn't have the correct extra hosts: %q", c.HostConfig.ExtraHosts)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerHostIPv6Config"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "host.#", "2"),
+					resource.TestCheckTypeSetElemNestedAttrs("docker_container.foo", "host.*", map[string]string{"host": "testhost6", "ip": "fd00::7"}),
 				),
 			},
 		},
@@ -1270,11 +1458,52 @@ func TestAccDockerContainer_port(t *testing.T) {
 				),
 			},
 			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPortConfig"),
+				PlanOnly: true,
+			},
+			{
 				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerConfig"),
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 					resource.TestCheckResourceAttr("docker_container.foo", "ports.#", "0"),
+				),
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_publishAllPortsWithPorts checks that the ports which are only published
+// because of 'publish_all_ports' do not cause a diff of the configured 'ports'.
+func TestAccDockerContainer_publishAllPortsWithPorts(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		// QF1008: could remove embedded field "NetworkSettingsBase" from selector
+		portMap := c.NetworkSettings.NetworkSettingsBase.Ports //nolint:staticcheck
+		if len(portMap["80/tcp"]) == 0 {
+			return fmt.Errorf("Expected the exposed port 80 to be published, but got %v", portMap)
+		}
+		if len(portMap["8080/tcp"]) != 1 || portMap["8080/tcp"][0].HostPort != "18584" {
+			return fmt.Errorf("Expected port 8080 to be published on the host port 18584, but got %v", portMap["8080/tcp"])
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPublishAllPortsWithPortsConfig"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "publish_all_ports", "true"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.0.internal", "8080"),
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.0.external", "18584"),
 				),
 			},
 		},
@@ -1440,6 +1669,10 @@ func TestAccDockerContainer_healthcheck(t *testing.T) {
 					testCheck,
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerHealthcheckConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1473,7 +1706,12 @@ func TestAccDockerContainer_nameattrnochange(t *testing.T) {
 				Config: fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerimageId"), "busybox:1.35.0"),
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerRunning("docker_container.foo", &c),
+					resource.TestCheckResourceAttr("docker_container.foo", "image", "busybox:1.35.0"),
 				),
+			},
+			{
+				Config:   fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerimageId"), "busybox:1.35.0"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1491,6 +1729,10 @@ func TestAccDockerContainer_cpus(t *testing.T) {
 					testAccContainerRunning("docker_container.foo", &c),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerCpus"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1506,6 +1748,10 @@ func TestAccDockerContainer_nostart(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					testAccContainerNotRunning("docker_container.foo", &c),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoStartConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1568,6 +1814,10 @@ func TestAccDockerContainer_exitcode(t *testing.T) {
 					resource.TestCheckResourceAttr("docker_container.foo", "exit_code", "123"),
 				),
 			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerExitCodeConfig"),
+				PlanOnly: true,
+			},
 		},
 	})
 }
@@ -1622,6 +1872,13 @@ func TestAccDockerContainer_ipv4address(t *testing.T) {
 		if _, ok := networks["tf-test"]; !ok {
 			return fmt.Errorf("Container doesn't have a correct network")
 		}
+		// Podman does not report the IPAM config of an endpoint, only the resulting address
+		if testAccIsPodman(t) {
+			if address := c.NetworkSettings.Networks["tf-test"].IPAddress; address != "10.0.1.123" {
+				return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", address)
+			}
+			return nil
+		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig == nil {
 			return fmt.Errorf("Container doesn't have a correct IPAM config")
 		}
@@ -1644,6 +1901,10 @@ func TestAccDockerContainer_ipv4address(t *testing.T) {
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 					resource.TestCheckResourceAttrSet("docker_container.foo", "network_data.0.mac_address"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNetworksIPv4AddressConfig"),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -1703,13 +1964,25 @@ func TestAccDockerContainer_dualstackaddress(t *testing.T) {
 		if _, ok := networks["tf-test"]; !ok {
 			return fmt.Errorf("Container doesn't have a correct network")
 		}
+		// Podman does not report the IPAM config of an endpoint, only the resulting addresses
+		if testAccIsPodman(t) {
+			endpoint := c.NetworkSettings.Networks["tf-test"]
+			if endpoint.IPAddress != "10.0.1.123" {
+				return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", endpoint.IPAddress)
+			}
+			if endpoint.GlobalIPv6Address != "fd00::123" {
+				return fmt.Errorf("Container doesn't have a correct IPv6 address: %s", endpoint.GlobalIPv6Address)
+			}
+			return nil
+		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig == nil {
 			return fmt.Errorf("Container doesn't have a correct IPAM config")
 		}
 		if c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv4Address != "10.0.1.123" {
 			return fmt.Errorf("Container doesn't have a correct IPv4 address")
 		}
-		if c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv6Address != "fd00:0:0:0::123" {
+		// newer versions of Docker report the address in its compressed form
+		if !ipAddressesEqual(c.NetworkSettings.Networks["tf-test"].IPAMConfig.IPv6Address, "fd00:0:0:0::123") {
 			return fmt.Errorf("Container doesn't have a correct IPv6 address")
 		}
 
@@ -1727,6 +2000,389 @@ func TestAccDockerContainer_dualstackaddress(t *testing.T) {
 					testCheck,
 					resource.TestCheckResourceAttr("docker_container.foo", "name", "tf-test"),
 				),
+			},
+			{
+				Config:   loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNetworksDualStackAddressConfig"),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftRuntime checks that the settings of a container which the
+// engines report in their own way do not cause a diff: the image, capabilities, security options,
+// log options, stop signal, ulimits, sysctls, resource limits and the like.
+func TestAccDockerContainer_noDriftRuntime(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+
+	// the runtimes the engines use by default
+	runtime := "runc"
+	if testAccRunsOnPodman(t) {
+		runtime = "crun"
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftRuntimeConfig"), fmt.Sprintf("runtime = %q", runtime))
+
+	testCheck := func(*terraform.State) error {
+		if c.Config.User != "1000:1000" {
+			return fmt.Errorf("Container has wrong user: %s", c.Config.User)
+		}
+		if c.HostConfig.Memory != 256*1024*1024 {
+			return fmt.Errorf("Container has wrong memory setting: %d", c.HostConfig.Memory)
+		}
+		if c.HostConfig.NanoCPUs != 500000000 {
+			return fmt.Errorf("Container has wrong cpus setting: %d", c.HostConfig.NanoCPUs)
+		}
+		if c.HostConfig.Init == nil || !*c.HostConfig.Init {
+			return fmt.Errorf("Container has no init process")
+		}
+		if c.Config.Labels["env"] != "test" {
+			return fmt.Errorf("Container does not have the correct labels: %v", c.Config.Labels)
+		}
+		foundEnv := false
+		for _, env := range c.Config.Env {
+			if env == "FOO=bar" {
+				foundEnv = true
+			}
+		}
+		if !foundEnv {
+			return fmt.Errorf("Container does not have the correct environment: %v", c.Config.Env)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "image", "busybox:1.35.0"),
+					resource.TestCheckResourceAttr(resourceName, "hostname", "tftest-host"),
+					resource.TestCheckResourceAttr(resourceName, "domainname", "example.org"),
+					resource.TestCheckResourceAttr(resourceName, "user", "1000:1000"),
+					resource.TestCheckResourceAttr(resourceName, "working_dir", "/tmp"),
+					resource.TestCheckResourceAttr(resourceName, "dns.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "dns_opts.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "dns_search.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "capabilities.#", "1"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.add.*", "NET_ADMIN"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.add.*", "CAP_SYS_TIME"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.drop.*", "CAP_CHOWN"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "capabilities.*.drop.*", "MKNOD"),
+					resource.TestCheckResourceAttr(resourceName, "security_opts.#", "2"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "security_opts.*", "no-new-privileges:true"),
+					resource.TestCheckTypeSetElemAttr(resourceName, "security_opts.*", "apparmor=unconfined"),
+					resource.TestCheckResourceAttr(resourceName, "log_driver", "json-file"),
+					resource.TestCheckResourceAttr(resourceName, "log_opts.max-size", "10m"),
+					resource.TestCheckResourceAttr(resourceName, "runtime", runtime),
+					resource.TestCheckResourceAttr(resourceName, "stop_signal", "SIGQUIT"),
+					resource.TestCheckResourceAttr(resourceName, "stop_timeout", "7"),
+					resource.TestCheckResourceAttr(resourceName, "init", "true"),
+					resource.TestCheckResourceAttr(resourceName, "restart", "on-failure"),
+					resource.TestCheckResourceAttr(resourceName, "max_retry_count", "3"),
+					resource.TestCheckResourceAttr(resourceName, "shm_size", "128"),
+					resource.TestCheckResourceAttr(resourceName, "memory", "256"),
+					resource.TestCheckResourceAttr(resourceName, "memory_swap", "512"),
+					resource.TestCheckResourceAttr(resourceName, "memory_reservation", "128"),
+					resource.TestCheckResourceAttr(resourceName, "cpu_shares", "512"),
+					resource.TestCheckResourceAttr(resourceName, "ipc_mode", "private"),
+					resource.TestCheckResourceAttr(resourceName, "ulimit.#", "1"),
+					resource.TestCheckResourceAttr(resourceName, "sysctls.net.ipv4.ip_unprivileged_port_start", "80"),
+					resource.TestCheckResourceAttr(resourceName, "healthcheck.0.interval", "5s"),
+					resource.TestCheckResourceAttr(resourceName, "healthcheck.0.retries", "3"),
+					resource.TestCheckResourceAttrPair("docker_container.digest", "image", "docker_image.foo", "repo_digest"),
+					resource.TestCheckResourceAttr("docker_container.digest", "memory_swap", "-1"),
+					resource.TestCheckResourceAttr("docker_container.digest", "stop_signal", "9"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "image", "busybox:1.35.0"),
+					resource.TestCheckResourceAttr(resourceName, "stop_signal", "SIGQUIT"),
+					resource.TestCheckResourceAttr(resourceName, "runtime", runtime),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_portsPublishedTwice checks that ports which are not listed in the order
+// the engine reports them in, with one container port published twice, do not cause a diff.
+func TestAccDockerContainer_portsPublishedTwice(t *testing.T) {
+	var c container.InspectResponse
+
+	testCheck := func(*terraform.State) error {
+		// QF1008: could remove embedded field "NetworkSettingsBase" from selector
+		portMap := c.NetworkSettings.NetworkSettingsBase.Ports //nolint:staticcheck
+		if len(portMap["80/tcp"]) != 2 {
+			return fmt.Errorf("Expected 2 bindings on port 80, but got %v", portMap["80/tcp"])
+		}
+		if len(portMap["81/tcp"]) != 1 || portMap["81/tcp"][0].HostPort != "18583" {
+			return fmt.Errorf("Expected port 81 to be published on the host port 18583, but got %v", portMap["81/tcp"])
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerPortsPublishedTwiceConfig"),
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.foo", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.foo", "ports.#", "3"),
+				),
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftNetwork checks that the network modes, the networks
+// and the published ports of a container do not cause a diff.
+func TestAccDockerContainer_noDriftNetwork(t *testing.T) {
+	var c container.InspectResponse
+
+	// Docker reports the container of the network mode 'container:<name|id>' as it was passed,
+	// Podman always reports its ID and the provider resolves the configured name
+	sharedContainerAttribute := "id"
+	if testAccRunsOnPodman(t) {
+		sharedContainerAttribute = "name"
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftNetworkConfig"), sharedContainerAttribute)
+
+	testCheck := func(*terraform.State) error {
+		networks := c.NetworkSettings.Networks
+		if len(networks) != 2 {
+			return fmt.Errorf("Container is not connected to 2 networks: %v", networks)
+		}
+		endpoint, ok := networks["tftest-nodrift-2"]
+		if !ok {
+			return fmt.Errorf("Container is not connected to the network tftest-nodrift-2: %v", networks)
+		}
+		if endpoint.IPAddress != "10.94.2.10" {
+			return fmt.Errorf("Container doesn't have a correct IPv4 address: %s", endpoint.IPAddress)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning("docker_container.mode", &c),
+					testCheck,
+					resource.TestCheckResourceAttr("docker_container.mode", "network_mode", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttr("docker_container.mode", "network_data.#", "2"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_mode", "bridge"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_data.#", "1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "network_data.0.network_name", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttrSet("docker_container.ports", "network_data.0.ip_address"),
+					resource.TestCheckResourceAttrSet("docker_container.ports", "network_data.0.mac_address"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.#", "3"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.internal", "53"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.external", "15353"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.ip", "127.0.0.1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.0.protocol", "udp"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.internal", "80"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.external", "18080"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.1.ip", "0.0.0.0"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.2.internal", "8080"),
+					testValueHigherEqualThan("docker_container.ports", "ports.2.external", 1024),
+					resource.TestCheckResourceAttr("docker_container.default", "network_mode", "bridge"),
+					resource.TestCheckResourceAttr("docker_container.default", "publish_all_ports", "true"),
+					resource.TestCheckResourceAttr("docker_container.host", "network_mode", "host"),
+					resource.TestCheckResourceAttr("docker_container.none", "network_mode", "none"),
+					resource.TestCheckResourceAttrWith("docker_container.shared", "network_mode", func(value string) error {
+						if !strings.HasPrefix(value, "container:") {
+							return fmt.Errorf("expected the network mode of another container, got %s", value)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("docker_container.mode", "network_mode", "tftest-nodrift-1"),
+					resource.TestCheckResourceAttr("docker_container.ports", "ports.#", "3"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftMounts checks that the mounts, volumes and tmpfs mounts of
+// a container do not cause a diff, although the engines report them in different ways.
+func TestAccDockerContainer_noDriftMounts(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+	// Podman ignores the volume options of a mount, the provider only accepts the ones without effect
+	volumeOptions := "no_copy = true"
+	if testAccRunsOnPodman(t) {
+		volumeOptions = `driver_name = "local"`
+	}
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftMountsConfig"), volumeOptions)
+
+	testCheck := func(*terraform.State) error {
+		destinations := map[string]container.MountPoint{}
+		for _, mountPoint := range c.Mounts {
+			destinations[mountPoint.Destination] = mountPoint
+		}
+
+		for _, destination := range []string{"/mnt/volume", "/mnt/bind", "/vol/named", "/vol/host", "/vol/anonymous"} {
+			if _, ok := destinations[destination]; !ok {
+				return fmt.Errorf("Mount %s not found: %v", destination, c.Mounts)
+			}
+		}
+		if destinations["/mnt/volume"].RW || destinations["/mnt/volume"].Name != "tftest-nodrift-volume-1" {
+			return fmt.Errorf("Bad mount /mnt/volume: %v", destinations["/mnt/volume"])
+		}
+		if !destinations["/vol/named"].RW || destinations["/vol/named"].Name != "tftest-nodrift-volume-2" {
+			return fmt.Errorf("Bad mount /vol/named: %v", destinations["/vol/named"])
+		}
+		if destinations["/vol/host"].RW || destinations["/vol/host"].Source != "/tmp" {
+			return fmt.Errorf("Bad mount /vol/host: %v", destinations["/vol/host"])
+		}
+		for _, target := range []string{"/tmpfs/options", "/tmpfs/defaults"} {
+			if _, ok := c.HostConfig.Tmpfs[target]; !ok {
+				return fmt.Errorf("tmpfs mount %s not found: %v", target, c.HostConfig.Tmpfs)
+			}
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "volumes.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs.%", "2"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs./tmpfs/options", "rw,noexec,nosuid"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs./tmpfs/defaults", ""),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "3"),
+					resource.TestCheckResourceAttr(resourceName, "tmpfs.%", "2"),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccDockerContainer_noDriftHostDirectory checks that a directory of the host which is mounted
+// into a container does not cause a diff. On Windows the engine runs in a Linux machine and
+// reports the path the directory has there, e.g. '/mnt/c/Users/me/data' for 'C:\Users\me\data'.
+func TestAccDockerContainer_noDriftHostDirectory(t *testing.T) {
+	var c container.InspectResponse
+	resourceName := "docker_container.foo"
+	hostDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDirectory, "marker"), []byte("from the host"), 0o644); err != nil {
+		t.Fatalf("failed to write a file into the host directory: %s", err)
+	}
+	escapedHostDirectory := strings.ReplaceAll(hostDirectory, "\\", "\\\\")
+	config := fmt.Sprintf(loadTestConfiguration(t, RESOURCE, "docker_container", "testAccDockerContainerNoDriftHostDirectoryConfig"), escapedHostDirectory, escapedHostDirectory)
+
+	testCheck := func(*terraform.State) error {
+		destinations := map[string]container.MountPoint{}
+		for _, mountPoint := range c.Mounts {
+			destinations[mountPoint.Destination] = mountPoint
+		}
+
+		for _, destination := range []string{"/mnt/bind", "/vol/host"} {
+			mountPoint, ok := destinations[destination]
+			if !ok {
+				return fmt.Errorf("Mount %s not found: %v", destination, c.Mounts)
+			}
+			// the last element of the path is the same in the machine of the engine
+			if filepath.Base(hostDirectory) != path.Base(mountPoint.Source) {
+				return fmt.Errorf("Bad mount %s, expected the directory %s: %v", destination, hostDirectory, mountPoint)
+			}
+		}
+		if !destinations["/mnt/bind"].RW || destinations["/vol/host"].RW {
+			return fmt.Errorf("Bad mounts, expected /mnt/bind to be writable and /vol/host to be read-only: %v", c.Mounts)
+		}
+
+		return nil
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:          func() { testAccPreCheck(t) },
+		ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeTestCheckFunc(
+					testAccContainerRunning(resourceName, &c),
+					testCheck,
+					resource.TestCheckResourceAttr(resourceName, "mounts.#", "1"),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "mounts.*", map[string]string{"source": hostDirectory}),
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "volumes.*", map[string]string{"host_path": hostDirectory}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// the state is read from the engine again
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemNestedAttrs(resourceName, "mounts.*", map[string]string{"source": hostDirectory}),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
 			},
 		},
 	})

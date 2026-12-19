@@ -109,6 +109,27 @@ resource "docker_service" "nginx_service" {
 }
 ```
 
+## Podman
+
+The provider also works with [Podman](https://podman.io/) through its Docker compatible API, rootless and rootful.
+Podman is detected automatically, so you only have to enable its socket and point the provider to it:
+
+```sh
+# rootless, use 'sudo systemctl enable --now podman.socket' for rootful Podman
+systemctl --user enable --now podman.socket
+```
+
+```hcl
+provider "docker" {
+  # rootless Podman of the user with the uid 1000, rootful Podman listens on unix:///run/podman/podman.sock
+  host = "unix:///run/user/1000/podman/podman.sock"
+}
+```
+
+Without a `host` and without `DOCKER_HOST` the provider uses the socket of Docker and falls back to the socket of Podman if Docker is not found.
+Swarm resources (`docker_service`, `docker_config`) and `docker_plugin` are not available on Podman.
+See the [Podman section of the documentation](https://registry.terraform.io/providers/kreuzwerker/docker/latest/docs#podman) for the details and the known differences to Docker.
+
 ## Building The Provider
 
 [Go](https://golang.org/doc/install) 1.18.x (to build the provider plugin)

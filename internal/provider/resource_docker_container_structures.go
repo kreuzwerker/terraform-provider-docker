@@ -2,12 +2,16 @@ package provider
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/containerd/platforms"
 	"github.com/docker/docker/api/types/blkiodev"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/go-connections/nat"
 	"github.com/docker/go-units"
@@ -58,14 +62,84 @@ func flattenContainerPorts(in nat.PortMap) []interface{} {
 	return out
 }
 
+// containerPortKey identifies the container side of a published port.
+func containerPortKey(port map[string]interface{}) string {
+	return fmt.Sprintf("%v/%v", port["internal"], port["protocol"])
+}
+
+// containerPortsEquivalent returns true if both lists publish the same ports, in whatever order.
+// The engine reports the ports sorted by the container port, which is not the order of the
+// configuration. A port without a host port, which is left to the engine, matches any host port.
+func containerPortsEquivalent(oldPorts []interface{}, newPorts []interface{}) bool {
+	if len(oldPorts) != len(newPorts) {
+		return false
+	}
+
+	remaining := make([]map[string]interface{}, 0, len(oldPorts))
+	for _, rawPort := range oldPorts {
+		port, ok := rawPort.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		remaining = append(remaining, port)
+	}
+	take := func(matches func(oldPort map[string]interface{}) bool) bool {
+		for i, oldPort := range remaining {
+			if matches(oldPort) {
+				remaining = append(remaining[:i], remaining[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+
+	// the ports with a host port first, so a port without one does not take their counterpart
+	withoutHostPort := make([]map[string]interface{}, 0)
+	for _, rawPort := range newPorts {
+		newPort, ok := rawPort.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		if external, _ := newPort["external"].(int); external == 0 {
+			withoutHostPort = append(withoutHostPort, newPort)
+			continue
+		}
+		if !take(func(oldPort map[string]interface{}) bool {
+			return containerPortKey(oldPort) == containerPortKey(newPort) && oldPort["external"] == newPort["external"] && oldPort["ip"] == newPort["ip"]
+		}) {
+			return false
+		}
+	}
+	for _, newPort := range withoutHostPort {
+		if !take(func(oldPort map[string]interface{}) bool {
+			return containerPortKey(oldPort) == containerPortKey(newPort) && oldPort["ip"] == newPort["ip"]
+		}) {
+			return false
+		}
+	}
+
+	return true
+}
+
 func flattenContainerNetworks(in *container.NetworkSettings) []interface{} {
 	out := make([]interface{}, 0)
 	if in == nil || in.Networks == nil || len(in.Networks) == 0 {
 		return out
 	}
 
+	// sorted by the name of the network, so the order does not change from one read to the next
 	networks := in.Networks
-	for networkName, networkData := range networks {
+	networkNames := make([]string, 0, len(networks))
+	for networkName := range networks {
+		networkNames = append(networkNames, networkName)
+	}
+	sort.Strings(networkNames)
+
+	for _, networkName := range networkNames {
+		networkData := networks[networkName]
+		if networkData == nil {
+			continue
+		}
 		m := make(map[string]interface{})
 		m["network_name"] = networkName
 		m["ip_address"] = networkData.IPAddress
@@ -78,6 +152,117 @@ func flattenContainerNetworks(in *container.NetworkSettings) []interface{} {
 		out = append(out, m)
 	}
 	return out
+}
+
+// connectedNetworksAdvanced returns the configured networks of a container it is still connected
+// to, and true if it was disconnected from at least one of them. A network is configured by its
+// name or its ID, while the engines report the endpoints of a container by the name of the network
+// and Podman reports the name as the ID as well. So a configured network which is not found among
+// the endpoints is resolved with resolveNetwork, which returns the name and the ID of the network
+// or false if they are not known. A network which cannot be resolved counts as connected: the
+// container is only reported as disconnected if this is certain.
+func connectedNetworksAdvanced(configured []interface{}, endpoints map[string]*network.EndpointSettings, resolveNetwork func(nameOrID string) (string, string, bool)) ([]interface{}, bool) {
+	isConnected := func(nameOrID string) bool {
+		if _, ok := endpoints[nameOrID]; ok {
+			return true
+		}
+		for _, endpoint := range endpoints {
+			if endpoint != nil && endpoint.NetworkID == nameOrID {
+				return true
+			}
+		}
+		return false
+	}
+
+	connected := make([]interface{}, 0, len(configured))
+	for _, rawNetwork := range configured {
+		configuredNetwork, ok := rawNetwork.(map[string]interface{})
+		if !ok {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		nameOrID, _ := configuredNetwork["name"].(string)
+		if nameOrID == "" || isConnected(nameOrID) {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		if resolveNetwork == nil {
+			connected = append(connected, rawNetwork)
+			continue
+		}
+		name, id, ok := resolveNetwork(nameOrID)
+		if !ok || isConnected(name) || isConnected(id) {
+			connected = append(connected, rawNetwork)
+		}
+	}
+
+	return connected, len(connected) != len(configured)
+}
+
+// containerNetworkDataNames returns the names of the networks of the 'network_data' attribute.
+func containerNetworkDataNames(networkData interface{}) []string {
+	rawNetworks, _ := networkData.([]interface{})
+	names := make([]string, 0, len(rawNetworks))
+	for _, rawNetwork := range rawNetworks {
+		if networkSettings, ok := rawNetwork.(map[string]interface{}); ok {
+			if name, _ := networkSettings["network_name"].(string); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+
+	return names
+}
+
+// newlyConnectedNetworks returns the names of the networks a container was connected to outside of
+// Terraform, sorted: the networks of its endpoints which are not configured with 'networks_advanced'
+// and which the container was not attached to when it was read the last time (knownNetworks, the
+// names of 'network_data'). That leaves out the network of the 'network_mode' and whatever else the
+// engine attaches a container to on its own. Without known networks, as after an import, nothing
+// can be told apart. resolveNetwork returns the name and the ID of a network given by either of them.
+func newlyConnectedNetworks(configured []interface{}, knownNetworks []string, endpoints map[string]*network.EndpointSettings, resolveNetwork func(nameOrID string) (string, string, bool)) []string {
+	if len(knownNetworks) == 0 {
+		return nil
+	}
+
+	expected := make(map[string]struct{}, len(knownNetworks)+3*len(configured))
+	for _, name := range knownNetworks {
+		expected[name] = struct{}{}
+	}
+	for _, rawNetwork := range configured {
+		configuredNetwork, ok := rawNetwork.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		nameOrID, _ := configuredNetwork["name"].(string)
+		if nameOrID == "" {
+			continue
+		}
+		expected[nameOrID] = struct{}{}
+		if _, isEndpoint := endpoints[nameOrID]; isEndpoint || resolveNetwork == nil {
+			continue
+		}
+		if name, id, ok := resolveNetwork(nameOrID); ok {
+			expected[name] = struct{}{}
+			expected[id] = struct{}{}
+		}
+	}
+
+	connected := make([]string, 0)
+	for name, endpoint := range endpoints {
+		if _, ok := expected[name]; ok {
+			continue
+		}
+		if endpoint != nil && endpoint.NetworkID != "" {
+			if _, ok := expected[endpoint.NetworkID]; ok {
+				continue
+			}
+		}
+		connected = append(connected, name)
+	}
+	sort.Strings(connected)
+
+	return connected
 }
 
 func flattenContainerNetworksAdvanced(in map[string]*network.EndpointSettings) *schema.Set {
@@ -393,6 +578,104 @@ func deviceSetToDockerDevices(devices *schema.Set) []container.DeviceMapping {
 	return retDevices
 }
 
+// expandContainerMounts converts the mounts schema to Docker mounts
+func expandContainerMounts(mounts *schema.Set) []mount.Mount {
+	retMounts := []mount.Mount{}
+	if mounts == nil {
+		return retMounts
+	}
+
+	for _, rawMount := range mounts.List() {
+		rawMount := rawMount.(map[string]interface{})
+		mountType := mount.Type(rawMount["type"].(string))
+		mountInstance := mount.Mount{
+			Type:   mountType,
+			Target: rawMount["target"].(string),
+			Source: rawMount["source"].(string),
+		}
+		if value, ok := rawMount["read_only"]; ok {
+			mountInstance.ReadOnly = value.(bool)
+		}
+
+		switch mountType {
+		case mount.TypeBind:
+			if value, ok := rawMount["bind_options"]; ok {
+				if len(value.([]interface{})) > 0 {
+					mountInstance.BindOptions = &mount.BindOptions{}
+					for _, rawBindOptions := range value.([]interface{}) {
+						// an empty block is nil
+						rawBindOptions, ok := rawBindOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
+						if value, ok := rawBindOptions["propagation"]; ok {
+							mountInstance.BindOptions.Propagation = mount.Propagation(value.(string))
+						}
+					}
+				}
+			}
+		case mount.TypeVolume:
+			if value, ok := rawMount["volume_options"]; ok {
+				if len(value.([]interface{})) > 0 {
+					mountInstance.VolumeOptions = &mount.VolumeOptions{}
+					for _, rawVolumeOptions := range value.([]interface{}) {
+						// an empty block is nil
+						rawVolumeOptions, ok := rawVolumeOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
+						if value, ok := rawVolumeOptions["no_copy"]; ok {
+							mountInstance.VolumeOptions.NoCopy = value.(bool)
+						}
+						if value, ok := rawVolumeOptions["labels"]; ok {
+							mountInstance.VolumeOptions.Labels = labelSetToMap(value.(*schema.Set))
+						}
+						// because it is not possible to nest maps
+						if value, ok := rawVolumeOptions["driver_name"]; ok {
+							if mountInstance.VolumeOptions.DriverConfig == nil {
+								mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
+							}
+							mountInstance.VolumeOptions.DriverConfig.Name = value.(string)
+						}
+						if value, ok := rawVolumeOptions["driver_options"]; ok {
+							if mountInstance.VolumeOptions.DriverConfig == nil {
+								mountInstance.VolumeOptions.DriverConfig = &mount.Driver{}
+							}
+							mountInstance.VolumeOptions.DriverConfig.Options = mapTypeMapValsToString(value.(map[string]interface{}))
+						}
+						if value, ok := rawVolumeOptions["subpath"]; ok {
+							mountInstance.VolumeOptions.Subpath = value.(string)
+						}
+					}
+				}
+			}
+		case mount.TypeTmpfs:
+			if value, ok := rawMount["tmpfs_options"]; ok {
+				if len(value.([]interface{})) > 0 {
+					mountInstance.TmpfsOptions = &mount.TmpfsOptions{}
+					for _, rawTmpfsOptions := range value.([]interface{}) {
+						// an empty block is nil
+						rawTmpfsOptions, ok := rawTmpfsOptions.(map[string]interface{})
+						if !ok {
+							continue
+						}
+						if value, ok := rawTmpfsOptions["size_bytes"]; ok {
+							mountInstance.TmpfsOptions.SizeBytes = (int64)(value.(int))
+						}
+						if value, ok := rawTmpfsOptions["mode"]; ok {
+							mountInstance.TmpfsOptions.Mode = os.FileMode(value.(int))
+						}
+					}
+				}
+			}
+		}
+
+		retMounts = append(retMounts, mountInstance)
+	}
+
+	return retMounts
+}
+
 func getDockerContainerMounts(container container.InspectResponse) []map[string]interface{} {
 	mounts := []map[string]interface{}{}
 	for _, mount := range container.HostConfig.Mounts {
@@ -449,10 +732,11 @@ func getDockerContainerMounts(container container.InspectResponse) []map[string]
 func flattenExtraHosts(in []string) []interface{} {
 	extraHosts := make([]interface{}, len(in))
 	for i, extraHost := range in {
-		extraHostSplit := strings.Split(extraHost, ":")
+		// only the first colon separates the host from its address, an IPv6 address has more of them
+		host, ip, _ := strings.Cut(extraHost, ":")
 		extraHosts[i] = map[string]interface{}{
-			"host": extraHostSplit[0],
-			"ip":   extraHostSplit[1],
+			"host": host,
+			"ip":   ip,
 		}
 	}
 
@@ -529,4 +813,212 @@ func flattenDeviceRequests(deviceRequests []container.DeviceRequest) []interface
 	}
 
 	return requests
+}
+
+// containerHasHealthcheck returns true if the container reports a health state. Docker reports none
+// for a container without a healthcheck, older versions of Podman report an empty one.
+func containerHasHealthcheck(c container.InspectResponse) bool {
+	if c.ContainerJSONBase == nil || c.State == nil || c.State.Health == nil { //nolint:staticcheck
+		return false
+	}
+	if c.State.Health.Status != "" {
+		return true
+	}
+
+	return c.Config != nil && c.Config.Healthcheck != nil && len(c.Config.Healthcheck.Test) > 0
+}
+
+// containerImageForState returns the value of the 'image' attribute for a container.
+//
+// Docker reports the image exactly as it was passed when the container was created. Podman always
+// reports the fully qualified name of the image, no matter whether the container was created from
+// a short name ('busybox:1.35.0' is reported as 'docker.io/library/busybox:1.35.0'), a digest or an
+// image ID. The configured value is kept if it is another spelling of the reported name or, if
+// resolveImageID is given, resolves to the image of the container. resolveImageID is only passed for
+// Podman and returns the ID of the image with the given name, or an empty string.
+func containerImageForState(configured string, c container.InspectResponse, resolveImageID func(image string) string) string {
+	// If the configured value begins with sha256: then we need to use {{ .Image }} value.
+	// If not, we can use Config.Image
+	// See https://github.com/kreuzwerker/terraform-provider-docker/issues/426#issuecomment-2828954974 for more details
+	if strings.HasPrefix(configured, "sha256:") {
+		return c.Image //nolint:staticcheck
+	}
+	if configured != "" && imageNamesEqual(configured, c.Config.Image) {
+		return configured
+	}
+	if resolveImageID != nil {
+		// Nothing is configured when a container is imported. The name Podman reports is not what
+		// the container was created from, so the image ID is used, as the attribute is documented.
+		if configured == "" {
+			return c.Image //nolint:staticcheck
+		}
+		if imageID := resolveImageID(configured); imageID != "" && imageID == c.Image { //nolint:staticcheck
+			return configured
+		}
+	}
+
+	return c.Config.Image
+}
+
+// linuxSignals are the numbers of the signals on Linux, the platform of the containers.
+// They do not depend on the platform Terraform runs on.
+var linuxSignals = map[string]int{
+	"HUP": 1, "INT": 2, "QUIT": 3, "ILL": 4, "TRAP": 5, "ABRT": 6, "IOT": 6, "BUS": 7, "FPE": 8,
+	"KILL": 9, "USR1": 10, "SEGV": 11, "USR2": 12, "PIPE": 13, "ALRM": 14, "TERM": 15, "STKFLT": 16,
+	"CHLD": 17, "CLD": 17, "CONT": 18, "STOP": 19, "TSTP": 20, "TTIN": 21, "TTOU": 22, "URG": 23,
+	"XCPU": 24, "XFSZ": 25, "VTALRM": 26, "PROF": 27, "WINCH": 28, "IO": 29, "POLL": 29, "PWR": 30,
+	"SYS": 31, "RTMIN": 34, "RTMAX": 64,
+}
+
+// parseLinuxSignal returns the number of a signal which is given by its number ('15') or
+// its name with or without the 'SIG' prefix ('SIGTERM', 'term', 'RTMIN+3').
+func parseLinuxSignal(rawSignal string) (int, bool) {
+	rawSignal = strings.TrimSpace(rawSignal)
+	if number, err := strconv.Atoi(rawSignal); err == nil {
+		return number, number > 0
+	}
+
+	name := strings.TrimPrefix(strings.ToUpper(rawSignal), "SIG")
+	offset := 0
+	if index := strings.IndexAny(name, "+-"); index > 0 {
+		parsedOffset, err := strconv.Atoi(name[index:])
+		if err != nil {
+			return 0, false
+		}
+		offset = parsedOffset
+		name = name[:index]
+		if name != "RTMIN" && name != "RTMAX" {
+			return 0, false
+		}
+	}
+
+	number, ok := linuxSignals[name]
+	if !ok {
+		return 0, false
+	}
+
+	return number + offset, true
+}
+
+// containerPlatformForState returns the value of the 'platform' attribute for a container. The
+// engines only report the operating system of a container, e.g. 'linux' for 'linux/amd64'. The
+// configured platform is kept if it is a platform of the reported operating system.
+func containerPlatformForState(configured string, reported string) string {
+	if configured == "" || configured == reported {
+		return reported
+	}
+
+	platform, err := platforms.Parse(configured)
+	if err != nil || platform.OS != reported {
+		return reported
+	}
+
+	return configured
+}
+
+// stopSignalForState returns the value of the 'stop_signal' attribute for a container. Docker reports
+// the signal as it was configured, Podman reports its number ('15' for 'SIGTERM'). The configured
+// value is kept if it is another spelling of the reported signal.
+func stopSignalForState(configured string, reported string) string {
+	if configured == "" || configured == reported {
+		return reported
+	}
+
+	configuredSignal, configuredOk := parseLinuxSignal(configured)
+	reportedSignal, reportedOk := parseLinuxSignal(reported)
+	if configuredOk && reportedOk && configuredSignal == reportedSignal {
+		return configured
+	}
+
+	return reported
+}
+
+// canonicalCapability returns a capability in upper case without the 'CAP_' prefix, so capabilities can be
+// compared independently of their spelling: 'cap_net_admin', 'NET_ADMIN' and 'CAP_NET_ADMIN' are the same capability.
+func canonicalCapability(capability string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(capability)), "CAP_")
+}
+
+// canonicalCapabilities returns the capabilities in their canonical spelling and
+// whether they contain all capabilities ('ALL').
+func canonicalCapabilities(capabilities []string) (map[string]struct{}, bool) {
+	canonical := make(map[string]struct{}, len(capabilities))
+	all := false
+	for _, capability := range capabilities {
+		capability = canonicalCapability(capability)
+		if capability == "ALL" {
+			all = true
+		}
+		canonical[capability] = struct{}{}
+	}
+
+	return canonical, all
+}
+
+// configuredContainerCapabilities returns the capabilities of the 'capabilities' block.
+// It returns false if the block is not set.
+func configuredContainerCapabilities(d *schema.ResourceData) ([]string, []string, bool) {
+	for _, rawCapabilities := range d.Get("capabilities").(*schema.Set).List() {
+		capabilities, ok := rawCapabilities.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		return stringSetToStringSlice(capabilities["add"].(*schema.Set)), stringSetToStringSlice(capabilities["drop"].(*schema.Set)), true
+	}
+
+	return nil, nil, false
+}
+
+// containerCapabilitiesForState returns the added and dropped capabilities for the 'capabilities' block.
+// The engines report the capabilities in their own spelling: Docker adds the 'CAP_' prefix ('CAP_NET_ADMIN'
+// for 'NET_ADMIN'), Podman removes it. The configured capabilities are kept if the reported ones only
+// differ in their spelling.
+func containerCapabilitiesForState(configuredAdd, configuredDrop, reportedAdd, reportedDrop []string) ([]string, []string) {
+	if capabilitiesEqual(configuredAdd, reportedAdd) && capabilitiesEqual(configuredDrop, reportedDrop) {
+		return configuredAdd, configuredDrop
+	}
+
+	return reportedAdd, reportedDrop
+}
+
+// capabilitiesEqual returns true if both lists contain the same capabilities, in any order and spelling.
+func capabilitiesEqual(a, b []string) bool {
+	canonicalA, _ := canonicalCapabilities(a)
+	canonicalB, _ := canonicalCapabilities(b)
+	if len(canonicalA) != len(canonicalB) {
+		return false
+	}
+	for capability := range canonicalA {
+		if _, ok := canonicalB[capability]; !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+// configuredContainerPorts returns those of the reported ports whose container port and protocol
+// are configured. With 'publish_all_ports' the engine reports the ports it published on its own
+// together with the configured ones.
+func configuredContainerPorts(configured []interface{}, reported []interface{}) []interface{} {
+	configuredKeys := make(map[string]struct{}, len(configured))
+	for _, rawPort := range configured {
+		if port, ok := rawPort.(map[string]interface{}); ok {
+			configuredKeys[containerPortKey(port)] = struct{}{}
+		}
+	}
+
+	ports := make([]interface{}, 0, len(reported))
+	for _, rawPort := range reported {
+		port, ok := rawPort.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, ok := configuredKeys[containerPortKey(port)]; ok {
+			ports = append(ports, rawPort)
+		}
+	}
+
+	return ports
 }

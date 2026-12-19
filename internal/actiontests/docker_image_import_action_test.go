@@ -3,7 +3,6 @@ package actiontests
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -19,21 +18,21 @@ func TestDockerImageImportAction_importsTarballIntoImage(t *testing.T) {
 	targetContainerName := fmt.Sprintf("tf-acc-docker-import-tgt-%d", time.Now().UnixNano())
 	imageRef := fmt.Sprintf("tf-acc-docker-imported-%d:latest", time.Now().UnixNano())
 	defer func() {
-		_ = exec.Command("docker", "image", "rm", "-f", imageRef).Run()
+		_ = containerCLI("image", "rm", "-f", imageRef).Run()
 	}()
 
 	tempDir := t.TempDir()
 	tarPath := filepath.Join(tempDir, "import.tar")
 
-	createCmd := exec.Command("docker", "run", "--name", sourceContainerName, "-d", "busybox:1.35.0", "sh", "-c", "sleep 300")
+	createCmd := containerCLI("run", "--name", sourceContainerName, "-d", "busybox:1.35.0", "sh", "-c", "sleep 300")
 	if output, err := createCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to create container for export: %s: %s", err, string(output))
 	}
 	defer func() {
-		_ = exec.Command("docker", "rm", "-f", sourceContainerName).Run()
+		_ = containerCLI("rm", "-f", sourceContainerName).Run()
 	}()
 
-	createFileCmd := exec.Command("docker", "exec", sourceContainerName, "sh", "-c", "echo imported > /tmp/docker_import_action_file")
+	createFileCmd := containerCLI("exec", sourceContainerName, "sh", "-c", "echo imported > /tmp/docker_import_action_file")
 	if output, err := createFileCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to create file inside export container: %s: %s", err, string(output))
 	}
@@ -43,7 +42,7 @@ func TestDockerImageImportAction_importsTarballIntoImage(t *testing.T) {
 		t.Fatalf("failed to create tar file: %s", err)
 	}
 
-	exportCmd := exec.Command("docker", "export", sourceContainerName)
+	exportCmd := containerCLI("export", sourceContainerName)
 	exportCmd.Stdout = exportFile
 	if err := exportCmd.Run(); err != nil {
 		_ = exportFile.Close()
@@ -92,12 +91,12 @@ action "docker_image_import" "import_export" {
 `, targetContainerName, tarPath, imageRef),
 
 				PostApplyFunc: func() {
-					checkCmd := exec.Command("docker", "image", "inspect", imageRef)
+					checkCmd := containerCLI("image", "inspect", imageRef)
 					if output, err := checkCmd.CombinedOutput(); err != nil {
 						t.Fatalf("expected imported image %q to exist: %s: %s", imageRef, err, string(output))
 					}
 
-					runCmd := exec.Command("docker", "run", "--rm", imageRef, "sh", "-c", "test -f /tmp/docker_import_action_file")
+					runCmd := containerCLI("run", "--rm", imageRef, "sh", "-c", "test -f /tmp/docker_import_action_file")
 					if output, err := runCmd.CombinedOutput(); err != nil {
 						t.Fatalf("expected imported image %q to contain the exported file: %s: %s", imageRef, err, string(output))
 					}

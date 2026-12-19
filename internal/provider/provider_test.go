@@ -8,9 +8,11 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"github.com/terraform-providers/terraform-provider-docker/internal/acctest"
 )
 
 var (
@@ -86,6 +88,57 @@ func TestProviderSetToRegistryAuth_StripsRepositoryPathFromServerAddress(t *test
 	}
 }
 
+func TestFrameworkRegistryAuthList(t *testing.T) {
+	t.Setenv("DOCKER_REGISTRY_USER", "env-user")
+	t.Setenv("DOCKER_REGISTRY_PASS", "env-password")
+	t.Setenv("DOCKER_CONFIG", "")
+
+	authList := frameworkRegistryAuthList([]frameworkRegistryAuthModel{
+		{
+			Address:  types.StringValue("registry.example.com:5000"),
+			Username: types.StringValue("user"),
+			Password: types.StringValue("password"),
+		},
+		{
+			Address: types.StringValue("https://env.example.com"),
+		},
+		{
+			Address:           types.StringValue("content.example.com"),
+			Username:          types.StringValue(""),
+			ConfigFileContent: types.StringValue(`{"auths":{"content.example.com":{"auth":"Y29udGVudC11c2VyOmNvbnRlbnQtcGFzc3dvcmQ="}}}`),
+		},
+		{
+			Address:      types.StringValue("open.example.com"),
+			Username:     types.StringValue(""),
+			AuthDisabled: types.BoolValue(true),
+		},
+	})
+
+	if configFile := authList[0].(map[string]interface{})["config_file"]; configFile != "~/.docker/config.json" {
+		t.Fatalf("want the default config file, got %s", configFile)
+	}
+
+	authConfigs, err := registryAuthListToAuthConfigs(authList)
+	if err != nil {
+		t.Fatalf("unexpected registryAuthListToAuthConfigs error: %s", err)
+	}
+
+	for registryHostname, expected := range map[string][2]string{
+		"registry.example.com:5000": {"user", "password"},
+		"env.example.com":           {"env-user", "env-password"},
+		"content.example.com":       {"content-user", "content-password"},
+		"open.example.com":          {"username", "password"},
+	} {
+		authConfig, ok := authConfigs.Configs[registryHostname]
+		if !ok {
+			t.Fatalf("expected an auth config for %s, got %#v", registryHostname, authConfigs.Configs)
+		}
+		if authConfig.Username != expected[0] || authConfig.Password != expected[1] {
+			t.Fatalf("want credentials %v for %s, got %s / %s", expected, registryHostname, authConfig.Username, authConfig.Password)
+		}
+	}
+}
+
 func TestAccDockerProvider_WithIncompleteRegistryAuth(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:          func() { testAccPreCheck(t) },
@@ -131,24 +184,148 @@ func TestAccDockerProvider_WithDisabledRegistryAuth(t *testing.T) {
 	})
 }
 
+const (
+	// podmanNoSwarmReason is the reason to skip tests of Docker Swarm features on Podman.
+	podmanNoSwarmReason = "Podman does not support Docker Swarm (services, configs, nodes, overlay and ingress networks)"
+	// podmanNoPluginsReason is the reason to skip tests of Docker plugins on Podman.
+	podmanNoPluginsReason = "Podman does not support Docker plugins"
+	// podmanNoClusterVolumesReason is the reason to skip tests of cluster volumes on Podman.
+	podmanNoClusterVolumesReason = "Podman does not support cluster (CSI) volumes, they require Docker Swarm"
+)
+
 func testAccPreCheck(t *testing.T) {
-	cmd := exec.Command("docker", "version")
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Docker must be available: %s", err)
-	}
-
-	cmd = exec.Command("docker", "node", "ls")
-	if err := cmd.Run(); err != nil {
-		cmd = exec.Command("docker", "swarm", "init", "--advertise-addr", "127.0.0.1")
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("Docker swarm could not be initialized: %s", err)
-		}
-	}
-
 	err := testAccProvider.Configure(context.Background(), terraform.NewResourceConfigRaw(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	cmd := testAccContainerCLI(t, "version")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Docker must be available: %s", err)
+	}
+
+	// Podman has no swarm mode. The tests which need it are skipped with skipIfPodman.
+	if testAccIsPodman(t) {
+		return
+	}
+
+	cmd = testAccContainerCLI(t, "node", "ls")
+	if err := cmd.Run(); err != nil {
+		cmd = testAccContainerCLI(t, "swarm", "init", "--advertise-addr", "127.0.0.1")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("Docker swarm could not be initialized: %s", err)
+		}
+	}
+}
+
+// testAccProviderConfig returns the configuration of the "main" provider instance.
+// The provider is configured from the environment if testAccPreCheck was not called yet,
+// so the helpers which rely on it can be used before resource.Test as well.
+func testAccProviderConfig(t *testing.T) *ProviderConfig {
+	t.Helper()
+
+	if testAccProvider.Meta() == nil {
+		err := testAccProvider.Configure(context.Background(), terraform.NewResourceConfigRaw(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return testAccProvider.Meta().(*ProviderConfig)
+}
+
+// testAccIsPodman returns true if the acceptance tests run against Podman
+// instead of Docker. The engine is detected with the client of the provider.
+func testAccIsPodman(t *testing.T) bool {
+	t.Helper()
+
+	engine, err := testAccProviderConfig(t).Engine(context.Background())
+	if err != nil {
+		t.Fatalf("failed to detect the container engine: %s", err)
+	}
+
+	return engine.IsPodman
+}
+
+// testAccRunsOnPodman returns true if the acceptance tests are enabled and run against Podman.
+// Unlike testAccIsPodman it needs no engine if the acceptance tests are disabled, so it can
+// be used to build the configuration of a test before resource.Test skips the test.
+func testAccRunsOnPodman(t *testing.T) bool {
+	t.Helper()
+
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		return false
+	}
+
+	return testAccIsPodman(t)
+}
+
+// testAccRunsOnRootlessPodman returns true if the acceptance tests are enabled and run against
+// rootless Podman, which cannot do everything rootful Podman can, e.g. pin a container to CPUs.
+func testAccRunsOnRootlessPodman(t *testing.T) bool {
+	t.Helper()
+
+	if !testAccRunsOnPodman(t) {
+		return false
+	}
+
+	ctx := context.Background()
+	client, err := testAccProviderConfig(t).MakeClient(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to create Docker client: %v", err)
+	}
+	info, err := client.Info(ctx)
+	if err != nil {
+		t.Fatalf("failed to get the info of the container engine: %s", err)
+	}
+
+	for _, securityOption := range info.SecurityOptions {
+		if securityOption == "name=rootless" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// skipIfPodman skips the test if it runs against Podman, e.g. because it covers a
+// feature Podman does not support. Tests which are guarded by 'TF_ACC' must call it
+// in their 'PreCheck' after testAccPreCheck, so no engine is needed to skip them.
+func skipIfPodman(t *testing.T, reason string) {
+	t.Helper()
+
+	if testAccIsPodman(t) {
+		t.Skipf("Skipping test on Podman: %s", reason)
+	}
+}
+
+// skipIfNotPodman skips the test unless it runs against Podman.
+func skipIfNotPodman(t *testing.T) {
+	t.Helper()
+
+	if !testAccIsPodman(t) {
+		t.Skip("Skipping test: it only applies to Podman")
+	}
+}
+
+// testAccContainerCLI returns the command which runs the container CLI with the given
+// arguments against the engine of the tests. The CLI is 'docker' for Docker and 'podman'
+// for Podman (if it is installed) and can be overridden with 'TEST_CONTAINER_CLI'.
+func testAccContainerCLI(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+
+	isPodman := testAccIsPodman(t)
+
+	return acctest.Command(acctest.ContainerCLI(isPodman), isPodman, testAccProviderConfig(t).DefaultConfig.Host, args...)
+}
+
+// testAccDockerCLI returns the command which runs the Docker CLI with the given arguments
+// against the engine of the tests. Use it only for commands the Podman CLI does not have,
+// like 'docker buildx', and testAccContainerCLI for everything else.
+func testAccDockerCLI(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+
+	return acctest.Command(acctest.DockerCLI, testAccIsPodman(t), testAccProviderConfig(t).DefaultConfig.Host, args...)
 }
 
 // testAccCheckNvidiaGPURequired skips test if NVIDIA GPU is not available for CDI testing

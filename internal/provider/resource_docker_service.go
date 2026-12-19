@@ -14,6 +14,7 @@ func resourceDockerService() *schema.Resource {
 		ReadContext:   resourceDockerServiceRead,
 		UpdateContext: resourceDockerServiceUpdate,
 		DeleteContext: resourceDockerServiceDelete,
+		CustomizeDiff: podmanUnsupportedCustomizeDiff("docker_service", podmanNoSwarmModeReason),
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},

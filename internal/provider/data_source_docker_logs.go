@@ -119,6 +119,11 @@ func dataSourceDockerLogsRead(ctx context.Context, d *schema.ResourceData, meta 
 		for scanner.Scan() {
 			line := scanner.Text()
 			if discard {
+				// a line which is shorter than the header is not prefixed with one, e.g. a line of a container with a tty
+				if len(line) < 8 {
+					lines = append(lines, line)
+					continue
+				}
 				line = line[8:]
 			}
 			lines = append(lines, line)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/user"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/customdiff"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -78,7 +79,11 @@ func daemonSchema() *schema.Schema {
 // (e.g. new ssh_opts for the same host) is the only in-place change.
 func withDaemon(r *schema.Resource) *schema.Resource {
 	r.Schema[daemonKey] = daemonSchema()
-	r.CustomizeDiff = daemonCustomizeDiff
+	if r.CustomizeDiff != nil {
+		r.CustomizeDiff = customdiff.All(r.CustomizeDiff, daemonCustomizeDiff)
+	} else {
+		r.CustomizeDiff = daemonCustomizeDiff
+	}
 	if r.UpdateContext == nil && r.UpdateWithoutTimeout == nil {
 		r.UpdateContext = schema.UpdateContextFunc(r.ReadContext)
 	}
@@ -115,7 +120,12 @@ func daemonBlock(d *schema.ResourceData) map[string]interface{} {
 // set, the provider configuration otherwise. Registry credentials are not
 // loaded here, so a refresh or destroy does not depend on them.
 func (c *ProviderConfig) resolveConfig(d *schema.ResourceData) (Config, error) {
-	m := daemonBlock(d)
+	return c.blockConfig(daemonBlock(d))
+}
+
+// blockConfig returns the connection of a daemon block, or the provider
+// configuration when there is none.
+func (c *ProviderConfig) blockConfig(m map[string]interface{}) (Config, error) {
 	if m == nil {
 		return *c.DefaultConfig, nil
 	}

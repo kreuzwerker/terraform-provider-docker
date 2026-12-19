@@ -30,6 +30,10 @@ type convergeConfig struct {
 // TF CRUD funcs
 // ///////////////
 func resourceDockerServiceCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
@@ -86,6 +90,10 @@ func resourceDockerServiceCreate(ctx context.Context, d *schema.ResourceData, me
 }
 
 func resourceDockerServiceRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	log.Printf("[INFO] Waiting for service: '%s' to expose all fields: max '%v seconds'", d.Id(), 30)
 
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
@@ -172,6 +180,10 @@ func resourceDockerServiceReadRefreshFunc(ctx context.Context,
 }
 
 func resourceDockerServiceUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
@@ -230,6 +242,10 @@ func resourceDockerServiceUpdate(ctx context.Context, d *schema.ResourceData, me
 }
 
 func resourceDockerServiceDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+	if diags := podmanUnsupportedDiag(ctx, d, meta, "docker_service", podmanNoSwarmModeReason); diags != nil {
+		return diags
+	}
+
 	client, err := meta.(*ProviderConfig).MakeClient(ctx, d)
 	if err != nil {
 		return diag.Errorf("failed to create Docker client: %v", err)
