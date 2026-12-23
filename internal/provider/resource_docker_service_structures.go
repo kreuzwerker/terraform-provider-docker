@@ -86,10 +86,19 @@ func flattenServiceUpdateOrRollbackConfig(in *swarm.UpdateConfig) []interface{} 
 	m["delay"] = shortDur(in.Delay)
 	m["failure_action"] = in.FailureAction
 	m["monitor"] = shortDur(in.Monitor)
-	m["max_failure_ratio"] = strconv.FormatFloat(float64(in.MaxFailureRatio), 'f', 1, 64)
+	m["max_failure_ratio"] = failureRatioToString(in.MaxFailureRatio)
 	m["order"] = in.Order
 	out = append(out, m)
 	return out
+}
+
+// failureRatioToString keeps all decimals of the ratio and at least one, e.g. "0.25" and "0.0"
+func failureRatioToString(ratio float32) string {
+	str := strconv.FormatFloat(float64(ratio), 'f', -1, 32)
+	if !strings.Contains(str, ".") {
+		str += ".0"
+	}
+	return str
 }
 
 func flattenServiceEndpoint(in swarm.Endpoint) []interface{} {
