@@ -193,6 +193,24 @@ func TestDockerServiceMaxFailureRatioDiffSuppress(t *testing.T) {
 	}
 }
 
+func TestDockerServiceMaxFailureRatioReadBack(t *testing.T) {
+	for _, ratio := range []string{"0.0", "0.001", "0.05", "0.1", "0.25", "0.96", "1.0"} {
+		t.Run(ratio, func(t *testing.T) {
+			updateConfig, err := createUpdateOrRollbackConfig([]interface{}{
+				map[string]interface{}{"max_failure_ratio": ratio},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			flattened := flattenServiceUpdateOrRollbackConfig(updateConfig)[0].(map[string]interface{})
+			if got := flattened["max_failure_ratio"]; got != ratio {
+				t.Fatalf("expected max_failure_ratio %q to be read back unchanged, got %q", ratio, got)
+			}
+		})
+	}
+}
+
 func TestMigrateServiceLabelState_empty_labels(t *testing.T) {
 	v0State := map[string]interface{}{
 		"name": "volume-name",
